@@ -12,6 +12,8 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include "common/CalibrationStore.hpp"
+#include "common/FlashLogger.hpp"
 #include "common/HistoryBuffer.hpp"
 #include "common/I2cBus.hpp"
 #include "common/Types.hpp"
@@ -21,7 +23,6 @@
 #include "sensors/Mq135Sensor.hpp"
 #include "web/WebServer.hpp"
 #include "web/WifiAp.hpp"
-#include "common/CalibrationStore.hpp"
 
 namespace {
 
@@ -37,11 +38,13 @@ constexpr uint8_t OLED_I2C_ADDR = 0x3C;
 
 constexpr const char* WIFI_AP_SSID = "Stacja-Pogodowa-ESP32";
 constexpr const char* WIFI_AP_PASS = "Stacja1234"; // min. 8 znakow
+constexpr int64_t FLASH_LOG_INTERVAL_US = 60'000'000LL; // zapis co 60 s
 
 QueueHandle_t g_sensorQueue = nullptr;
 I2cBus g_i2cBus;
 HistoryBuffer<60> g_history;
 CalibrationStore g_calibration;
+FlashLogger g_flashLogger;
 std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
@@ -59,10 +62,12 @@ void sensorTask(void* /*pvParameters*/) {
 
     TickType_t lastWakeTime = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(2000);
+    int64_t lastFlashLogUs = esp_timer_get_time();
 
     while (true) {
         SensorData data{};
-        data.uptimeSec = static_cast<uint32_t>(esp_timer_get_time() / 1'000'000ULL);
+        const int64_t nowUs = esp_timer_get_time();
+        data.uptimeSec = static_cast<uint32_t>(nowUs / 1'000'000ULL);
 
         EnvReading env{};
         esp_err_t envErr = envSensor->read(env);
@@ -88,6 +93,11 @@ void sensorTask(void* /*pvParameters*/) {
         }
 
         g_history.push(data);
+
+        if ((nowUs - lastFlashLogUs) >= FLASH_LOG_INTERVAL_US) {
+            lastFlashLogUs = nowUs;
+            g_flashLogger.append(data, g_calibration.getLocation());
+        }
 
         if (xQueueSend(g_sensorQueue, &data, pdMS_TO_TICKS(100)) != pdPASS) {
             ESP_LOGW(TAG_SENS, "Kolejka pelna - pominieto probke");
@@ -158,7 +168,7 @@ void displayTask(void* /*pvParameters*/) {
 } // namespace
 
 extern "C" void app_main(void) {
-    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 4: SoftAP + HTTP Server)");
+    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 5A: SPIFFS Logger + Czas + Lokalizacja)");
 
     if (g_i2cBus.init(I2C_SDA_PIN, I2C_SCL_PIN) != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad inicjalizacji magistrali I2C!");
@@ -176,7 +186,11 @@ extern "C" void app_main(void) {
 
     g_calibration.load();
 
-    g_webServer = std::make_unique<WebServer>(g_history, g_calibration);
+    if (g_flashLogger.init() != ESP_OK) {
+        ESP_LOGW(TAG_MAIN, "SPIFFS niedostepny - rejestrator offline wylaczony");
+    }
+
+    g_webServer = std::make_unique<WebServer>(g_history, g_calibration, g_flashLogger);
     if (g_webServer->start() != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad uruchamiania serwera HTTP!");
         return;
@@ -188,6 +202,6 @@ extern "C" void app_main(void) {
         return;
     }
 
-    xTaskCreate(sensorTask, "sensor_task", 4096, nullptr, 5, nullptr);
+    xTaskCreate(sensorTask, "sensor_task", 6144, nullptr, 5, nullptr);
     xTaskCreate(displayTask, "display_task", 4096, nullptr, 4, nullptr);
 }

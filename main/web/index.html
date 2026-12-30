@@ -24,11 +24,13 @@
   .toggle input { margin:0; accent-color:var(--acc); }
   .toggle.disabled { opacity:.45; cursor:default; }
   .dot { display:inline-block; width:10px; height:10px; border-radius:50%; }
-  .cal-row { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; }
-  .cal-row input { flex:1; min-width:180px; padding:9px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--txt); font-size:.9rem; }
-  .cal-row button { padding:9px 14px; border-radius:8px; border:0; background:var(--acc); color:#0f172a; font-weight:600; font-size:.9rem; cursor:pointer; }
-  .cal-row button:disabled { background:#334155; color:#64748b; cursor:not-allowed; }
-  .cal-msg { font-size:.82rem; margin-top:8px; min-height:1.1em; color:var(--mut); }
+  .row { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; align-items:center; }
+  .row input, .row select { flex:1; min-width:170px; padding:9px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--txt); font-size:.9rem; }
+  .btn { padding:9px 14px; border-radius:8px; border:0; background:var(--acc); color:#0f172a; font-weight:600; font-size:.9rem; cursor:pointer; text-decoration:none; display:inline-block; }
+  .btn.sec { background:#334155; color:var(--txt); }
+  .btn:disabled { background:#334155; color:#64748b; cursor:not-allowed; }
+  .msg { font-size:.82rem; margin-top:8px; min-height:1.1em; color:var(--mut); }
+  .hidden { display:none; }
 </style>
 </head>
 <body>
@@ -69,19 +71,50 @@
   </div>
 
   <div class="card">
+    <div class="lbl">Rejestrator offline (pamiec Flash)</div>
+    <div class="sub" id="logInfo">Lokalizacja: -- | Zapisane rekordy: 0 | Zegar: brak</div>
+    <div class="row">
+      <select id="locSelect">
+        <option value="Pokój akademicki">Pokój akademicki</option>
+        <option value="Łazienka">Łazienka</option>
+        <option value="Ulica">Ulica</option>
+        <option value="Uczelnia">Uczelnia</option>
+        <option value="__custom__">Inne miejsce...</option>
+      </select>
+      <input type="text" id="locCustom" class="hidden" maxlength="32" placeholder="Wpisz nazwe miejsca">
+      <button class="btn" id="locBtn">Zapisz miejsce</button>
+    </div>
+    <div class="row">
+      <button class="btn sec" id="logNowBtn">Zapisz pomiar teraz</button>
+      <a class="btn sec" href="/api/logs.csv">Pobierz CSV</a>
+      <button class="btn" disabled title="Dostepne w Etapie 5B">Wyslij do Supabase (Etap 5B)</button>
+    </div>
+    <div class="msg" id="logMsg">Automatyczny zapis do pamieci Flash odbywa sie co 60 sekund.</div>
+  </div>
+
+  <div class="card">
     <div class="lbl">Kalibracja bazy MQ-135 (pamiec NVS)</div>
     <div class="sub" id="calInfo">Baza 100%: -- mV | Biezacy odczyt: -- mV</div>
-    <div class="cal-row">
+    <div class="row">
       <input type="text" id="calInput" placeholder='Wpisz "zapisz", aby odblokowac' autocomplete="off">
-      <button id="calBtn" disabled>Zapisz biezacy odczyt jako 100%</button>
+      <button class="btn" id="calBtn" disabled>Zapisz biezacy odczyt jako 100%</button>
     </div>
-    <div class="cal-msg" id="calMsg">Wystaw rozgrzana stacje na swieze powietrze (5-10 min), wpisz "zapisz" i zatwierdz.</div>
+    <div class="msg" id="calMsg">Wystaw rozgrzana stacje na swieze powietrze (5-10 min), wpisz "zapisz" i zatwierdz.</div>
   </div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
+const PRESET_LOCS = ['Pokój akademicki', 'Łazienka', 'Ulica', 'Uczelnia'];
 let lastData = null;
+let locInitialized = false;
+
+async function syncPhoneTime() {
+  try {
+    const epoch = Math.floor(Date.now() / 1000);
+    await fetch('/api/time', { method: 'POST', body: String(epoch) });
+  } catch (e) {}
+}
 
 function drawChart(data) {
   const c = $('chart'), ctx = c.getContext('2d');
@@ -148,9 +181,56 @@ function drawChart(data) {
   $(id).addEventListener('change', () => { if (lastData) drawChart(lastData); });
 });
 
+$('locSelect').addEventListener('change', () => {
+  const isCustom = $('locSelect').value === '__custom__';
+  $('locCustom').classList.toggle('hidden', !isCustom);
+  if (isCustom) $('locCustom').focus();
+});
+
+$('locBtn').addEventListener('click', async () => {
+  const val = $('locSelect').value === '__custom__' ? $('locCustom').value.trim() : $('locSelect').value;
+  if (!val) {
+    $('logMsg').style.color = 'var(--bad)';
+    $('logMsg').textContent = 'Wpisz nazwe lokalizacji.';
+    return;
+  }
+  try {
+    const res = await fetch('/api/location', { method: 'POST', body: val });
+    const json = await res.json();
+    if (res.ok && json.ok) {
+      $('logMsg').style.color = 'var(--ok)';
+      $('logMsg').textContent = 'Zapisano lokalizacje w NVS: ' + json.location;
+      refresh();
+    } else {
+      $('logMsg').style.color = 'var(--bad)';
+      $('logMsg').textContent = 'Blad: ' + (json.msg || 'nie udalo sie zapisac');
+    }
+  } catch (e) {
+    $('logMsg').style.color = 'var(--bad)';
+    $('logMsg').textContent = 'Brak polaczenia z ESP32.';
+  }
+});
+
+$('logNowBtn').addEventListener('click', async () => {
+  try {
+    const res = await fetch('/api/log-now', { method: 'POST' });
+    const json = await res.json();
+    if (res.ok && json.ok) {
+      $('logMsg').style.color = 'var(--ok)';
+      $('logMsg').textContent = 'Zapisano biezacy pomiar w Flash (lacznie rekordow: ' + json.logCount + ').';
+      refresh();
+    } else {
+      $('logMsg').style.color = 'var(--bad)';
+      $('logMsg').textContent = 'Blad: ' + (json.msg || 'nie udalo sie zapisac');
+    }
+  } catch (e) {
+    $('logMsg').style.color = 'var(--bad)';
+    $('logMsg').textContent = 'Brak polaczenia z ESP32.';
+  }
+});
+
 $('calInput').addEventListener('input', () => {
-  const ready = $('calInput').value.trim().toLowerCase() === 'zapisz';
-  $('calBtn').disabled = !ready;
+  $('calBtn').disabled = ($('calInput').value.trim().toLowerCase() !== 'zapisz');
 });
 
 $('calBtn').addEventListener('click', async () => {
@@ -158,7 +238,6 @@ $('calBtn').addEventListener('click', async () => {
   $('calBtn').disabled = true;
   $('calMsg').style.color = 'var(--mut)';
   $('calMsg').textContent = 'Zapisywanie w pamieci NVS...';
-
   try {
     const res = await fetch('/api/calibrate', { method: 'POST', body: 'zapisz' });
     const json = await res.json();
@@ -201,16 +280,32 @@ async function refresh() {
     $('calInfo').textContent =
       'Baza 100%: ' + d.aqBaseMv + ' mV (' + (d.aqCal ? 'zapisana w NVS' : 'domyslna') +
       ') | Biezacy odczyt: ' + d.aqMv + ' mV';
+
+    const clk = d.timeSynced ? new Date(d.epoch * 1000).toLocaleTimeString('pl-PL') : 'niezsynchronizowany';
+    $('logInfo').textContent =
+      'Lokalizacja: ' + d.loc + ' | Rekordy: ' + d.logCount +
+      ' (' + d.logUsedKb + '/' + d.logTotalKb + ' KB) | Zegar: ' + clk;
+
+    if (!locInitialized && d.loc) {
+      locInitialized = true;
+      if (PRESET_LOCS.includes(d.loc)) {
+        $('locSelect').value = d.loc;
+      } else {
+        $('locSelect').value = '__custom__';
+        $('locCustom').value = d.loc;
+        $('locCustom').classList.remove('hidden');
+      }
+    }
+
     $('uptime').textContent = 'Uptime: ' + d.up + ' s';
     $('status').textContent = 'Online';
-
     drawChart(data);
   } catch (e) {
     $('status').textContent = 'Brak polaczenia';
   }
 }
 
-refresh();
+syncPhoneTime().then(refresh);
 setInterval(refresh, 2000);
 </script>
 </body>
