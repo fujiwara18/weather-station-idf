@@ -1,8 +1,10 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "common/I2cBus.cpp"
         "sensors/Dht11Sensor.cpp"
         "sensors/Mq135Sensor.cpp"
+        "display/OledDisplay.cpp"
     INCLUDE_DIRS
         "."
 )

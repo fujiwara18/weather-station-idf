@@ -1,5 +1,6 @@
 #include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 
 #include "freertos/FreeRTOS.h"
@@ -11,7 +12,10 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include "common/HistoryBuffer.hpp"
+#include "common/I2cBus.hpp"
 #include "common/Types.hpp"
+#include "display/OledDisplay.hpp"
 #include "sensors/Dht11Sensor.hpp"
 #include "sensors/IEnvSensor.hpp"
 #include "sensors/Mq135Sensor.hpp"
@@ -20,29 +24,32 @@ namespace {
 
 constexpr const char* TAG_MAIN = "APP";
 constexpr const char* TAG_SENS = "SENSOR_TASK";
-constexpr const char* TAG_CONS = "DISPLAY_TASK";
+constexpr const char* TAG_DISP = "DISPLAY_TASK";
 
 constexpr gpio_num_t DHT_PIN = GPIO_NUM_4;
-constexpr adc_channel_t MQ135_ADC_CH = ADC_CHANNEL_6; // GPIO 34 na ESP32 (ADC1)
+constexpr adc_channel_t MQ135_ADC_CH = ADC_CHANNEL_6; // GPIO 34 (ADC1)
+constexpr gpio_num_t I2C_SDA_PIN = GPIO_NUM_21;
+constexpr gpio_num_t I2C_SCL_PIN = GPIO_NUM_22;
+constexpr uint8_t OLED_I2C_ADDR = 0x3C;
 
 QueueHandle_t g_sensorQueue = nullptr;
+I2cBus g_i2cBus;
+HistoryBuffer<60> g_history;
 
 void sensorTask(void* /*pvParameters*/) {
-    // W Etapie 6 podmienisz tylko tę jedną linijkę na Bme280Sensor
     std::unique_ptr<IEnvSensor> envSensor = std::make_unique<Dht11Sensor>(DHT_PIN);
     Mq135Sensor mq135(MQ135_ADC_CH, 2.0f);
 
     if (envSensor->init() != ESP_OK) {
         ESP_LOGE(TAG_SENS, "Blad inicjalizacji %s", envSensor->name());
-    } else {
-        ESP_LOGI(TAG_SENS, "Zainicjalizowano czujnik: %s", envSensor->name());
     }
-
     if (mq135.init() != ESP_OK) {
-        ESP_LOGE(TAG_SENS, "Blad inicjalizacji MQ-135 (ADC1_CH6 / GPIO34)");
+        ESP_LOGE(TAG_SENS, "Blad inicjalizacji MQ-135");
     }
 
-    // DHT11 wymaga min. 1 s po włączeniu zasilania przed pierwszym pomiarem
+    // Startowa baza czystego powietrza (dopasuje się w dół po rozgrzaniu grzałki)
+    int mqBaselineMv = 650;
+
     vTaskDelay(pdMS_TO_TICKS(1500));
 
     TickType_t lastWakeTime = xTaskGetTickCount();
@@ -66,11 +73,19 @@ void sensorTask(void* /*pvParameters*/) {
 
         Mq135Reading mq{};
         if (mq135.read(mq) == ESP_OK) {
+            // Jeśli po rozgrzaniu napięcie w czystym pokoju spadnie niżej, aktualizujemy bazę
+            if (mq.sensorMv > 150 && mq.sensorMv < mqBaselineMv) {
+                mqBaselineMv = mq.sensorMv;
+            }
             data.airQualityRaw = mq.raw;
             data.airQualityMv = mq.sensorMv;
+            data.airQualityPct = computeAirQualityPct(mq.sensorMv, mqBaselineMv);
+            data.airQualityLevel = classifyAirQuality(data.airQualityPct);
         } else {
             ESP_LOGW(TAG_SENS, "Blad odczytu MQ-135");
         }
+
+        g_history.push(data);
 
         if (xQueueSend(g_sensorQueue, &data, pdMS_TO_TICKS(100)) != pdPASS) {
             ESP_LOGW(TAG_SENS, "Kolejka pelna - pominieto probke");
@@ -80,26 +95,60 @@ void sensorTask(void* /*pvParameters*/) {
     }
 }
 
-void consumerTask(void* /*pvParameters*/) {
-    SensorData received{};
+void renderScreen(OledDisplay& oled, const SensorData& d) {
+    char line[24];
+    oled.clear();
 
+    std::snprintf(line, sizeof(line), "STACJA   UP:%" PRIu32 "S", d.uptimeSec);
+    oled.drawText(0, 0, line, 1);
+    oled.drawHLine(0, 10, OledDisplay::WIDTH);
+
+    if (d.envValid) {
+        std::snprintf(line, sizeof(line), "T:%.1f C", d.temperatureC);
+        oled.drawText(0, 16, line, 2);
+
+        std::snprintf(line, sizeof(line), "H:%.1f %%", d.humidityPct);
+        oled.drawText(0, 34, line, 2);
+    } else {
+        oled.drawText(0, 16, "T:--.- C", 2);
+        oled.drawText(0, 34, "H:--.- %", 2);
+    }
+
+    std::snprintf(line, sizeof(line), "AIR:%s %d%%",
+                  airQualityLabel(d.airQualityLevel), d.airQualityPct);
+    oled.drawText(0, 54, line, 1);
+
+    oled.flush();
+}
+
+void displayTask(void* /*pvParameters*/) {
+    // Alokujemy obiekt na stercie, żeby bufor 1 KB nie obciążał stosu taska
+    auto oled = std::make_unique<OledDisplay>(g_i2cBus, OLED_I2C_ADDR, 0);
+    bool oledReady = (oled->init() == ESP_OK);
+
+    if (oledReady) {
+        oled->clear();
+        oled->drawText(10, 24, "STACJA START...", 1);
+        oled->flush();
+    } else {
+        ESP_LOGW(TAG_DISP, "OLED niedostepny - kontynuuje z samymi logami");
+    }
+
+    SensorData received{};
     while (true) {
         if (xQueueReceive(g_sensorQueue, &received, portMAX_DELAY) == pdPASS) {
-            if (received.envValid) {
-                ESP_LOGI(TAG_CONS,
-                         "T=%.1f C | H=%.1f %% | MQ135 raw=%d (~%d mV na AO) | up=%" PRIu32 "s | heap=%" PRIu32 "B",
-                         received.temperatureC,
-                         received.humidityPct,
-                         received.airQualityRaw,
-                         received.airQualityMv,
-                         received.uptimeSec,
-                         esp_get_free_heap_size());
-            } else {
-                ESP_LOGW(TAG_CONS,
-                         "DHT11 brak odczytu | MQ135 raw=%d (~%d mV na AO) | up=%" PRIu32 "s",
-                         received.airQualityRaw,
-                         received.airQualityMv,
-                         received.uptimeSec);
+            ESP_LOGI(TAG_DISP,
+                     "T=%.1f C | H=%.1f %% | AIR=%s (%d%%, %d mV) | up=%" PRIu32 "s | heap=%" PRIu32 "B",
+                     received.temperatureC,
+                     received.humidityPct,
+                     airQualityLabel(received.airQualityLevel),
+                     received.airQualityPct,
+                     received.airQualityMv,
+                     received.uptimeSec,
+                     esp_get_free_heap_size());
+
+            if (oledReady) {
+                renderScreen(*oled, received);
             }
         }
     }
@@ -108,7 +157,16 @@ void consumerTask(void* /*pvParameters*/) {
 } // namespace
 
 extern "C" void app_main(void) {
-    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 2: IEnvSensor + DHT11 + MQ-135)");
+    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 3: OLED I2C + Mutex + Historia)");
+
+    if (g_i2cBus.init(I2C_SDA_PIN, I2C_SCL_PIN) != ESP_OK) {
+        ESP_LOGE(TAG_MAIN, "Blad inicjalizacji magistrali I2C!");
+        return;
+    }
+    if (!g_history.init()) {
+        ESP_LOGE(TAG_MAIN, "Blad inicjalizacji bufora historii!");
+        return;
+    }
 
     g_sensorQueue = xQueueCreate(5, sizeof(SensorData));
     if (g_sensorQueue == nullptr) {
@@ -117,5 +175,5 @@ extern "C" void app_main(void) {
     }
 
     xTaskCreate(sensorTask, "sensor_task", 4096, nullptr, 5, nullptr);
-    xTaskCreate(consumerTask, "consumer_task", 4096, nullptr, 4, nullptr);
+    xTaskCreate(displayTask, "display_task", 4096, nullptr, 4, nullptr);
 }
