@@ -5,6 +5,10 @@ idf_component_register(
         "sensors/Dht11Sensor.cpp"
         "sensors/Mq135Sensor.cpp"
         "display/OledDisplay.cpp"
+        "web/WifiAp.cpp"
+        "web/WebServer.cpp"
     INCLUDE_DIRS
         "."
+    EMBED_TXTFILES
+        "web/index.html"
 )

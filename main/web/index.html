@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stacja Pogodowa ESP32</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:780px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:14px; }
+  h1 { font-size:1.25rem; margin:0; }
+  .meta { font-size:.85rem; color:var(--mut); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:14px; }
+  .card { background:var(--card); border-radius:10px; padding:14px; }
+  .lbl { font-size:.78rem; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+  .val { font-size:1.85rem; font-weight:700; margin-top:4px; }
+  .sub { font-size:.8rem; color:var(--mut); margin-top:2px; }
+  canvas { width:100%; height:240px; display:block; background:#0b1220; border-radius:8px; margin-top:8px; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; align-items:center; font-size:.8rem; color:var(--mut); margin-top:10px; }
+  .toggle { display:inline-flex; align-items:center; gap:6px; cursor:pointer; user-select:none; }
+  .toggle input { margin:0; accent-color:#38bdf8; }
+  .toggle.disabled { opacity:.45; cursor:default; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Stacja Pogodowa ESP32</h1>
+    <span class="meta" id="status">Laczenie...</span>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div class="lbl">Temperatura</div>
+      <div class="val" id="temp">--.- C</div>
+      <div class="sub">Czujnik srodowiskowy</div>
+    </div>
+    <div class="card">
+      <div class="lbl">Wilgotnosc</div>
+      <div class="val" id="hum">--.- %</div>
+      <div class="sub" id="press">Cisnienie: brak BME280</div>
+    </div>
+    <div class="card">
+      <div class="lbl">Jakosc powietrza</div>
+      <div class="val" id="aq">-- %</div>
+      <div class="sub" id="aqSub">MQ-135: -- mV</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Historia ostatnich 60 pomiarow</div>
+    <canvas id="chart" width="720" height="240"></canvas>
+    <div class="legend">
+      <label class="toggle"><input type="checkbox" id="chkT" checked><i class="dot" style="background:#38bdf8"></i>Temp (C)</label>
+      <label class="toggle"><input type="checkbox" id="chkH" checked><i class="dot" style="background:#fbbf24"></i>Wilgotnosc (%)</label>
+      <label class="toggle"><input type="checkbox" id="chkAq" checked><i class="dot" style="background:#4ade80"></i>Powietrze (%)</label>
+      <label class="toggle disabled" id="lblP"><input type="checkbox" id="chkP" checked disabled><i class="dot" style="background:#c084fc"></i><span id="txtP">Cisnienie (brak BME280)</span></label>
+      <span style="margin-left:auto" id="uptime">Uptime: 0 s</span>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastData = null;
+
+function drawChart(data) {
+  const c = $('chart'), ctx = c.getContext('2d');
+  const w = c.width, h = c.height, padL = 42, padR = 40, padY = 24;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padY + (h - 2 * padY) * (i / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+  }
+
+  const hist = (data && data.history) ? data.history : [];
+  if (hist.length < 2) return;
+
+  const hasP = !!(data.latest && data.latest.hasP);
+  const plot = (vals, minV, span, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = padL + (w - padL - padR) * (i / (vals.length - 1));
+      const y = (h - padY) - (h - 2 * padY) * ((v - minV) / span);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+
+  ctx.font = '11px system-ui';
+
+  if ($('chkT').checked) {
+    const temps = hist.map(p => p.t);
+    const tMin = Math.floor(Math.min(...temps) - 1);
+    const tMax = Math.ceil(Math.max(...temps) + 1);
+    plot(temps, tMin, Math.max(1, tMax - tMin), '#38bdf8');
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText(tMax + ' C', 4, padY + 4);
+    ctx.fillText(tMin + ' C', 4, h - padY + 4);
+  }
+
+  if ($('chkH').checked) {
+    plot(hist.map(p => p.h), 0, 100, '#fbbf24');
+  }
+  if ($('chkAq').checked) {
+    plot(hist.map(p => p.aqPct), 0, 100, '#4ade80');
+  }
+  if ($('chkH').checked || $('chkAq').checked) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('100%', w - 36, padY + 4);
+    ctx.fillText('50%', w - 30, h / 2 + 4);
+    ctx.fillText('0%', w - 24, h - padY + 4);
+  }
+
+  if (hasP && $('chkP').checked) {
+    const press = hist.map(p => p.p).filter(v => v > 0);
+    if (press.length >= 2) {
+      const pMin = Math.floor(Math.min(...press) - 1);
+      const pMax = Math.ceil(Math.max(...press) + 1);
+      plot(hist.map(p => p.p), pMin, Math.max(1, pMax - pMin), '#c084fc');
+      $('txtP').textContent = 'Cisnienie (' + pMin + '-' + pMax + ' hPa)';
+    }
+  }
+}
+
+['chkT', 'chkH', 'chkAq', 'chkP'].forEach(id => {
+  $(id).addEventListener('change', () => { if (lastData) drawChart(lastData); });
+});
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/data');
+    const data = await res.json();
+    lastData = data;
+    const d = data.latest;
+
+    $('temp').textContent = d.valid ? d.t.toFixed(1) + ' C' : '--.- C';
+    $('hum').textContent = d.valid ? d.h.toFixed(1) + ' %' : '--.- %';
+    $('press').textContent = d.hasP ? ('Cisnienie: ' + d.p.toFixed(1) + ' hPa') : 'Cisnienie: brak BME280';
+
+    $('chkP').disabled = !d.hasP;
+    $('lblP').classList.toggle('disabled', !d.hasP);
+    if (!d.hasP) $('txtP').textContent = 'Cisnienie (brak BME280)';
+
+    const aqEl = $('aq');
+    aqEl.textContent = d.aqPct + ' %';
+    aqEl.style.color = d.aqPct >= 80 ? 'var(--ok)' : (d.aqPct >= 55 ? 'var(--warn)' : 'var(--bad)');
+    $('aqSub').textContent = d.aqLabel + ' | MQ-135: ' + d.aqMv + ' mV';
+    $('uptime').textContent = 'Uptime: ' + d.up + ' s';
+    $('status').textContent = 'Online';
+
+    drawChart(data);
+  } catch (e) {
+    $('status').textContent = 'Brak polaczenia';
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

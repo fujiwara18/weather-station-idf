@@ -19,6 +19,8 @@
 #include "sensors/Dht11Sensor.hpp"
 #include "sensors/IEnvSensor.hpp"
 #include "sensors/Mq135Sensor.hpp"
+#include "web/WebServer.hpp"
+#include "web/WifiAp.hpp"
 
 namespace {
 
@@ -32,9 +34,13 @@ constexpr gpio_num_t I2C_SDA_PIN = GPIO_NUM_21;
 constexpr gpio_num_t I2C_SCL_PIN = GPIO_NUM_22;
 constexpr uint8_t OLED_I2C_ADDR = 0x3C;
 
+constexpr const char* WIFI_AP_SSID = "Stacja-Pogodowa-ESP32";
+constexpr const char* WIFI_AP_PASS = "Stacja1234"; // min. 8 znakow
+
 QueueHandle_t g_sensorQueue = nullptr;
 I2cBus g_i2cBus;
 HistoryBuffer<60> g_history;
+std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
     std::unique_ptr<IEnvSensor> envSensor = std::make_unique<Dht11Sensor>(DHT_PIN);
@@ -47,9 +53,7 @@ void sensorTask(void* /*pvParameters*/) {
         ESP_LOGE(TAG_SENS, "Blad inicjalizacji MQ-135");
     }
 
-    // Startowa baza czystego powietrza (dopasuje się w dół po rozgrzaniu grzałki)
     int mqBaselineMv = 650;
-
     vTaskDelay(pdMS_TO_TICKS(1500));
 
     TickType_t lastWakeTime = xTaskGetTickCount();
@@ -73,7 +77,6 @@ void sensorTask(void* /*pvParameters*/) {
 
         Mq135Reading mq{};
         if (mq135.read(mq) == ESP_OK) {
-            // Jeśli po rozgrzaniu napięcie w czystym pokoju spadnie niżej, aktualizujemy bazę
             if (mq.sensorMv > 150 && mq.sensorMv < mqBaselineMv) {
                 mqBaselineMv = mq.sensorMv;
             }
@@ -99,7 +102,7 @@ void renderScreen(OledDisplay& oled, const SensorData& d) {
     char line[24];
     oled.clear();
 
-    std::snprintf(line, sizeof(line), "STACJA   UP:%" PRIu32 "S", d.uptimeSec);
+    std::snprintf(line, sizeof(line), "192.168.4.1  %" PRIu32 "S", d.uptimeSec);
     oled.drawText(0, 0, line, 1);
     oled.drawHLine(0, 10, OledDisplay::WIDTH);
 
@@ -122,13 +125,13 @@ void renderScreen(OledDisplay& oled, const SensorData& d) {
 }
 
 void displayTask(void* /*pvParameters*/) {
-    // Alokujemy obiekt na stercie, żeby bufor 1 KB nie obciążał stosu taska
     auto oled = std::make_unique<OledDisplay>(g_i2cBus, OLED_I2C_ADDR, 0);
     bool oledReady = (oled->init() == ESP_OK);
 
     if (oledReady) {
         oled->clear();
-        oled->drawText(10, 24, "STACJA START...", 1);
+        oled->drawText(0, 16, "WIFI SOFTAP:", 1);
+        oled->drawText(0, 30, "192.168.4.1", 1);
         oled->flush();
     } else {
         ESP_LOGW(TAG_DISP, "OLED niedostepny - kontynuuje z samymi logami");
@@ -138,13 +141,12 @@ void displayTask(void* /*pvParameters*/) {
     while (true) {
         if (xQueueReceive(g_sensorQueue, &received, portMAX_DELAY) == pdPASS) {
             ESP_LOGI(TAG_DISP,
-                     "T=%.1f C | H=%.1f %% | AIR=%s (%d%%, %d mV) | up=%" PRIu32 "s | heap=%" PRIu32 "B",
+                     "T=%.1f C | H=%.1f %% | AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
                      received.temperatureC,
                      received.humidityPct,
                      airQualityLabel(received.airQualityLevel),
                      received.airQualityPct,
                      received.airQualityMv,
-                     received.uptimeSec,
                      esp_get_free_heap_size());
 
             if (oledReady) {
@@ -157,7 +159,7 @@ void displayTask(void* /*pvParameters*/) {
 } // namespace
 
 extern "C" void app_main(void) {
-    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 3: OLED I2C + Mutex + Historia)");
+    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 4: SoftAP + HTTP Server)");
 
     if (g_i2cBus.init(I2C_SDA_PIN, I2C_SCL_PIN) != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad inicjalizacji magistrali I2C!");
@@ -165,6 +167,17 @@ extern "C" void app_main(void) {
     }
     if (!g_history.init()) {
         ESP_LOGE(TAG_MAIN, "Blad inicjalizacji bufora historii!");
+        return;
+    }
+
+    if (WifiAp::start(WIFI_AP_SSID, WIFI_AP_PASS) != ESP_OK) {
+        ESP_LOGE(TAG_MAIN, "Blad uruchamiania Wi-Fi SoftAP!");
+        return;
+    }
+
+    g_webServer = std::make_unique<WebServer>(g_history);
+    if (g_webServer->start() != ESP_OK) {
+        ESP_LOGE(TAG_MAIN, "Blad uruchamiania serwera HTTP!");
         return;
     }
 
