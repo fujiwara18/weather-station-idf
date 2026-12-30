@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stacja Pogodowa ESP32</title>
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --acc:#38bdf8; }
   * { box-sizing:border-box; }
   body { margin:0; padding:16px; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
   .wrap { max-width:780px; margin:0 auto; }
@@ -13,16 +13,22 @@
   h1 { font-size:1.25rem; margin:0; }
   .meta { font-size:.85rem; color:var(--mut); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:14px; }
-  .card { background:var(--card); border-radius:10px; padding:14px; }
+  .card { background:var(--card); border-radius:10px; padding:14px; margin-bottom:14px; }
+  .grid .card { margin-bottom:0; }
   .lbl { font-size:.78rem; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
   .val { font-size:1.85rem; font-weight:700; margin-top:4px; }
   .sub { font-size:.8rem; color:var(--mut); margin-top:2px; }
   canvas { width:100%; height:240px; display:block; background:#0b1220; border-radius:8px; margin-top:8px; }
   .legend { display:flex; flex-wrap:wrap; gap:12px; align-items:center; font-size:.8rem; color:var(--mut); margin-top:10px; }
   .toggle { display:inline-flex; align-items:center; gap:6px; cursor:pointer; user-select:none; }
-  .toggle input { margin:0; accent-color:#38bdf8; }
+  .toggle input { margin:0; accent-color:var(--acc); }
   .toggle.disabled { opacity:.45; cursor:default; }
   .dot { display:inline-block; width:10px; height:10px; border-radius:50%; }
+  .cal-row { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; }
+  .cal-row input { flex:1; min-width:180px; padding:9px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--txt); font-size:.9rem; }
+  .cal-row button { padding:9px 14px; border-radius:8px; border:0; background:var(--acc); color:#0f172a; font-weight:600; font-size:.9rem; cursor:pointer; }
+  .cal-row button:disabled { background:#334155; color:#64748b; cursor:not-allowed; }
+  .cal-msg { font-size:.82rem; margin-top:8px; min-height:1.1em; color:var(--mut); }
 </style>
 </head>
 <body>
@@ -60,6 +66,16 @@
       <label class="toggle disabled" id="lblP"><input type="checkbox" id="chkP" checked disabled><i class="dot" style="background:#c084fc"></i><span id="txtP">Cisnienie (brak BME280)</span></label>
       <span style="margin-left:auto" id="uptime">Uptime: 0 s</span>
     </div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Kalibracja bazy MQ-135 (pamiec NVS)</div>
+    <div class="sub" id="calInfo">Baza 100%: -- mV | Biezacy odczyt: -- mV</div>
+    <div class="cal-row">
+      <input type="text" id="calInput" placeholder='Wpisz "zapisz", aby odblokowac' autocomplete="off">
+      <button id="calBtn" disabled>Zapisz biezacy odczyt jako 100%</button>
+    </div>
+    <div class="cal-msg" id="calMsg">Wystaw rozgrzana stacje na swieze powietrze (5-10 min), wpisz "zapisz" i zatwierdz.</div>
   </div>
 </div>
 
@@ -107,12 +123,9 @@ function drawChart(data) {
     ctx.fillText(tMin + ' C', 4, h - padY + 4);
   }
 
-  if ($('chkH').checked) {
-    plot(hist.map(p => p.h), 0, 100, '#fbbf24');
-  }
-  if ($('chkAq').checked) {
-    plot(hist.map(p => p.aqPct), 0, 100, '#4ade80');
-  }
+  if ($('chkH').checked) plot(hist.map(p => p.h), 0, 100, '#fbbf24');
+  if ($('chkAq').checked) plot(hist.map(p => p.aqPct), 0, 100, '#4ade80');
+
   if ($('chkH').checked || $('chkAq').checked) {
     ctx.fillStyle = '#94a3b8';
     ctx.fillText('100%', w - 36, padY + 4);
@@ -135,6 +148,37 @@ function drawChart(data) {
   $(id).addEventListener('change', () => { if (lastData) drawChart(lastData); });
 });
 
+$('calInput').addEventListener('input', () => {
+  const ready = $('calInput').value.trim().toLowerCase() === 'zapisz';
+  $('calBtn').disabled = !ready;
+});
+
+$('calBtn').addEventListener('click', async () => {
+  if ($('calInput').value.trim().toLowerCase() !== 'zapisz') return;
+  $('calBtn').disabled = true;
+  $('calMsg').style.color = 'var(--mut)';
+  $('calMsg').textContent = 'Zapisywanie w pamieci NVS...';
+
+  try {
+    const res = await fetch('/api/calibrate', { method: 'POST', body: 'zapisz' });
+    const json = await res.json();
+    if (res.ok && json.ok) {
+      $('calInput').value = '';
+      $('calMsg').style.color = 'var(--ok)';
+      $('calMsg').textContent = 'Zapisano nowa baze 100%: ' + json.baselineMv + ' mV (przetrwa restart ESP32).';
+      refresh();
+    } else {
+      $('calMsg').style.color = 'var(--bad)';
+      $('calMsg').textContent = 'Blad: ' + (json.msg || 'nie udalo sie zapisac');
+      $('calBtn').disabled = false;
+    }
+  } catch (e) {
+    $('calMsg').style.color = 'var(--bad)';
+    $('calMsg').textContent = 'Brak polaczenia z ESP32.';
+    $('calBtn').disabled = false;
+  }
+});
+
 async function refresh() {
   try {
     const res = await fetch('/api/data');
@@ -154,6 +198,9 @@ async function refresh() {
     aqEl.textContent = d.aqPct + ' %';
     aqEl.style.color = d.aqPct >= 80 ? 'var(--ok)' : (d.aqPct >= 55 ? 'var(--warn)' : 'var(--bad)');
     $('aqSub').textContent = d.aqLabel + ' | MQ-135: ' + d.aqMv + ' mV';
+    $('calInfo').textContent =
+      'Baza 100%: ' + d.aqBaseMv + ' mV (' + (d.aqCal ? 'zapisana w NVS' : 'domyslna') +
+      ') | Biezacy odczyt: ' + d.aqMv + ' mV';
     $('uptime').textContent = 'Uptime: ' + d.up + ' s';
     $('status').textContent = 'Online';
 

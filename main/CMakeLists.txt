@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "common/CalibrationStore.cpp"
         "common/I2cBus.cpp"
         "sensors/Dht11Sensor.cpp"
         "sensors/Mq135Sensor.cpp"

@@ -21,6 +21,7 @@
 #include "sensors/Mq135Sensor.hpp"
 #include "web/WebServer.hpp"
 #include "web/WifiAp.hpp"
+#include "common/CalibrationStore.hpp"
 
 namespace {
 
@@ -40,6 +41,7 @@ constexpr const char* WIFI_AP_PASS = "Stacja1234"; // min. 8 znakow
 QueueHandle_t g_sensorQueue = nullptr;
 I2cBus g_i2cBus;
 HistoryBuffer<60> g_history;
+CalibrationStore g_calibration;
 std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
@@ -53,7 +55,6 @@ void sensorTask(void* /*pvParameters*/) {
         ESP_LOGE(TAG_SENS, "Blad inicjalizacji MQ-135");
     }
 
-    int mqBaselineMv = 650;
     vTaskDelay(pdMS_TO_TICKS(1500));
 
     TickType_t lastWakeTime = xTaskGetTickCount();
@@ -77,9 +78,7 @@ void sensorTask(void* /*pvParameters*/) {
 
         Mq135Reading mq{};
         if (mq135.read(mq) == ESP_OK) {
-            if (mq.sensorMv > 150 && mq.sensorMv < mqBaselineMv) {
-                mqBaselineMv = mq.sensorMv;
-            }
+            const int mqBaselineMv = g_calibration.getBaselineMv();
             data.airQualityRaw = mq.raw;
             data.airQualityMv = mq.sensorMv;
             data.airQualityPct = computeAirQualityPct(mq.sensorMv, mqBaselineMv);
@@ -175,7 +174,9 @@ extern "C" void app_main(void) {
         return;
     }
 
-    g_webServer = std::make_unique<WebServer>(g_history);
+    g_calibration.load();
+
+    g_webServer = std::make_unique<WebServer>(g_history, g_calibration);
     if (g_webServer->start() != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad uruchamiania serwera HTTP!");
         return;
