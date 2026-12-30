@@ -1,0 +1,3 @@
+get_idf - every terminal session
+idf.py set-target esp32 - only once to build sdkconfig
+idf.py -p /dev/ttyUSB0 flash monitor - the compilation itself
