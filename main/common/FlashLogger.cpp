@@ -3,6 +3,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <ctime>
+#include <sys/stat.h>
 
 #include "esp_log.h"
 #include "esp_spiffs.h"
@@ -12,8 +13,13 @@ constexpr const char* TAG = "FLASH_LOG";
 constexpr const char* PARTITION_LABEL = "storage";
 constexpr const char* BASE_PATH = "/spiffs";
 constexpr const char* LOG_FILE_PATH = "/spiffs/logs.csv";
-constexpr size_t MIN_FREE_BYTES = 16384; // zostawiamy 16 KB rezerwy dla SPIFFS
+constexpr size_t MIN_FREE_BYTES = 16384;
+
+bool fileExists(const char* path) {
+    struct stat st{};
+    return stat(path, &st) == 0 && st.st_size > 0;
 }
+} // namespace
 
 FlashLogger::~FlashLogger() {
     if (mounted_) {
@@ -26,8 +32,8 @@ FlashLogger::~FlashLogger() {
     }
 }
 
-size_t FlashLogger::countLinesUnlocked() const {
-    FILE* f = std::fopen(LOG_FILE_PATH, "r");
+size_t FlashLogger::countLinesInFile(const char* path) {
+    FILE* f = std::fopen(path, "r");
     if (f == nullptr) {
         return 0;
     }
@@ -41,6 +47,26 @@ size_t FlashLogger::countLinesUnlocked() const {
     }
     std::fclose(f);
     return lines;
+}
+
+bool FlashLogger::streamSingleFile(const char* path, ChunkWriter writer, void* ctx) {
+    FILE* f = std::fopen(path, "r");
+    if (f == nullptr) {
+        return true;
+    }
+
+    char buf[512];
+    bool ok = true;
+    while (ok) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n == 0) {
+            break;
+        }
+        ok = writer(buf, n, ctx);
+    }
+
+    std::fclose(f);
+    return ok;
 }
 
 esp_err_t FlashLogger::init() {
@@ -66,7 +92,7 @@ esp_err_t FlashLogger::init() {
     }
 
     mounted_ = true;
-    recordCount_ = countLinesUnlocked();
+    recordCount_ = countLinesInFile(SYNC_FILE_PATH) + countLinesInFile(LOG_FILE_PATH);
 
     size_t total = 0;
     size_t used = 0;
@@ -139,23 +165,11 @@ esp_err_t FlashLogger::streamFile(ChunkWriter writer, void* ctx) const {
         return ESP_ERR_TIMEOUT;
     }
 
-    FILE* f = std::fopen(LOG_FILE_PATH, "r");
-    if (f == nullptr) {
-        xSemaphoreGive(mutex_);
-        return ESP_OK; // brak pliku = 0 rekordów
+    bool ok = streamSingleFile(SYNC_FILE_PATH, writer, ctx);
+    if (ok) {
+        ok = streamSingleFile(LOG_FILE_PATH, writer, ctx);
     }
 
-    char buf[512];
-    bool ok = true;
-    while (ok) {
-        const size_t n = std::fread(buf, 1, sizeof(buf), f);
-        if (n == 0) {
-            break;
-        }
-        ok = writer(buf, n, ctx);
-    }
-
-    std::fclose(f);
     xSemaphoreGive(mutex_);
     return ok ? ESP_OK : ESP_FAIL;
 }
@@ -168,6 +182,7 @@ esp_err_t FlashLogger::clear() {
         return ESP_ERR_TIMEOUT;
     }
 
+    std::remove(SYNC_FILE_PATH);
     std::remove(LOG_FILE_PATH);
     recordCount_ = 0;
     ESP_LOGI(TAG, "Wyczyszczono lokalne logi w SPIFFS");
@@ -190,4 +205,40 @@ FlashStats FlashLogger::getStats() const {
 
     xSemaphoreGive(mutex_);
     return stats;
+}
+
+bool FlashLogger::beginSync() {
+    if (!mounted_ || mutex_ == nullptr) {
+        return false;
+    }
+    if (xSemaphoreTake(mutex_, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+
+    bool ready = fileExists(SYNC_FILE_PATH);
+    if (!ready && fileExists(LOG_FILE_PATH)) {
+        if (std::rename(LOG_FILE_PATH, SYNC_FILE_PATH) == 0) {
+            ready = true;
+        } else {
+            ESP_LOGE(TAG, "Blad zmiany nazwy logs.csv -> sync.csv");
+        }
+    }
+
+    xSemaphoreGive(mutex_);
+    return ready;
+}
+
+void FlashLogger::completeSync() {
+    if (!mounted_ || mutex_ == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(mutex_, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+
+    std::remove(SYNC_FILE_PATH);
+    recordCount_ = countLinesInFile(LOG_FILE_PATH);
+    ESP_LOGI(TAG, "Usunieto sync.csv, pozostalo w kolejce: %zu", recordCount_);
+
+    xSemaphoreGive(mutex_);
 }

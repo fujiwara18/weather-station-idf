@@ -21,8 +21,9 @@ constexpr const char* CSV_HEADER =
 
 WebServer::WebServer(const HistoryBuffer<60>& history,
                      CalibrationStore& calibration,
-                     FlashLogger& logger)
-    : history_(history), calibration_(calibration), logger_(logger) {}
+                     FlashLogger& logger,
+                     SupabaseSync& sync)
+    : history_(history), calibration_(calibration), logger_(logger), sync_(sync) {}
 
 WebServer::~WebServer() {
     stop();
@@ -61,14 +62,15 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
     const bool isCal = self->calibration_.isSaved();
     const std::string loc = self->calibration_.getLocation();
     const FlashStats stats = self->logger_.getStats();
+    const SyncStatus syncSt = self->sync_.getStatus();
 
     const time_t now = std::time(nullptr);
     const bool timeSynced = (now >= 1700000000);
 
     std::string json;
-    json.reserve(5600);
+    json.reserve(6000);
 
-    char buf[420];
+    char buf[640];
     if (count > 0) {
         const SensorData& d = samples[count - 1];
         std::snprintf(
@@ -76,24 +78,32 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
             "{\"latest\":{\"t\":%.1f,\"h\":%.1f,\"p\":%.1f,\"hasP\":%s,\"valid\":%s,"
             "\"aqPct\":%d,\"aqLabel\":\"%s\",\"aqMv\":%d,\"aqBaseMv\":%d,\"aqCal\":%s,"
             "\"up\":%" PRIu32 ",\"loc\":\"%s\",\"timeSynced\":%s,\"epoch\":%" PRId64 ","
-            "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu},\"history\":[",
+            "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu,"
+            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\"},\"history\":[",
             d.temperatureC, d.humidityPct, d.pressureHpa,
             d.hasPressure ? "true" : "false",
             d.envValid ? "true" : "false",
             d.airQualityPct, airQualityLabel(d.airQualityLevel), d.airQualityMv,
             baseMv, isCal ? "true" : "false", d.uptimeSec,
             loc.c_str(), timeSynced ? "true" : "false", static_cast<int64_t>(now),
-            stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024);
+            stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024,
+            syncSt.running ? "true" : "false",
+            syncSt.lastOk ? "true" : "false",
+            syncSt.message.c_str());
     } else {
         std::snprintf(
             buf, sizeof(buf),
             "{\"latest\":{\"t\":0,\"h\":0,\"p\":0,\"hasP\":false,\"valid\":false,"
             "\"aqPct\":0,\"aqLabel\":\"BRAK\",\"aqMv\":0,\"aqBaseMv\":%d,\"aqCal\":%s,"
             "\"up\":0,\"loc\":\"%s\",\"timeSynced\":%s,\"epoch\":%" PRId64 ","
-            "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu},\"history\":[",
+            "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu,"
+            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\"},\"history\":[",
             baseMv, isCal ? "true" : "false",
             loc.c_str(), timeSynced ? "true" : "false", static_cast<int64_t>(now),
-            stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024);
+            stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024,
+            syncSt.running ? "true" : "false",
+            syncSt.lastOk ? "true" : "false",
+            syncSt.message.c_str());
     }
     json += buf;
 
@@ -228,6 +238,23 @@ esp_err_t WebServer::handleExportCsv(httpd_req_t* req) {
     return err;
 }
 
+esp_err_t WebServer::handleSync(httpd_req_t* req) {
+    auto* self = static_cast<WebServer*>(req->user_ctx);
+    httpd_resp_set_type(req, "application/json");
+
+    if (self->logger_.getStats().recordCount == 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"Brak rekordow w Flash do wyslania\"}");
+    }
+
+    if (!self->sync_.startAsync()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"Synchronizacja juz trwa\"}");
+    }
+
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"msg\":\"Rozpoczeto wysylke do Supabase...\"}");
+}
+
 esp_err_t WebServer::start() {
     if (server_ != nullptr) {
         return ESP_OK;
@@ -244,13 +271,14 @@ esp_err_t WebServer::start() {
     }
 
     const httpd_uri_t uris[] = {
-        { "/",             HTTP_GET,  &WebServer::handleIndex,     this },
-        { "/api/data",     HTTP_GET,  &WebServer::handleData,      this },
-        { "/api/calibrate",HTTP_POST, &WebServer::handleCalibrate, this },
-        { "/api/time",     HTTP_POST, &WebServer::handleTime,      this },
-        { "/api/location", HTTP_POST, &WebServer::handleLocation,  this },
-        { "/api/log-now",  HTTP_POST, &WebServer::handleLogNow,    this },
-        { "/api/logs.csv", HTTP_GET,  &WebServer::handleExportCsv, this },
+        { "/",              HTTP_GET,  &WebServer::handleIndex,     this },
+        { "/api/data",      HTTP_GET,  &WebServer::handleData,      this },
+        { "/api/calibrate", HTTP_POST, &WebServer::handleCalibrate, this },
+        { "/api/time",      HTTP_POST, &WebServer::handleTime,      this },
+        { "/api/location",  HTTP_POST, &WebServer::handleLocation,  this },
+        { "/api/log-now",   HTTP_POST, &WebServer::handleLogNow,    this },
+        { "/api/logs.csv",  HTTP_GET,  &WebServer::handleExportCsv, this },
+        { "/api/sync",      HTTP_POST, &WebServer::handleSync,      this },
     };
 
     for (const auto& uri : uris) {

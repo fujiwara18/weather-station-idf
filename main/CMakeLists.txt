@@ -8,6 +8,7 @@ idf_component_register(
         "sensors/Mq135Sensor.cpp"
         "display/OledDisplay.cpp"
         "web/WifiAp.cpp"
+        "web/SupabaseSync.cpp"
         "web/WebServer.cpp"
     INCLUDE_DIRS
         "."

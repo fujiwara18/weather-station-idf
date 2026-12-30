@@ -23,6 +23,7 @@
 #include "sensors/Mq135Sensor.hpp"
 #include "web/WebServer.hpp"
 #include "web/WifiAp.hpp"
+#include "web/SupabaseSync.hpp"
 
 namespace {
 
@@ -45,6 +46,7 @@ I2cBus g_i2cBus;
 HistoryBuffer<60> g_history;
 CalibrationStore g_calibration;
 FlashLogger g_flashLogger;
+SupabaseSync g_supabaseSync(g_flashLogger);
 std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
@@ -189,8 +191,13 @@ extern "C" void app_main(void) {
     if (g_flashLogger.init() != ESP_OK) {
         ESP_LOGW(TAG_MAIN, "SPIFFS niedostepny - rejestrator offline wylaczony");
     }
+    
+    if (!g_supabaseSync.init()) {
+        ESP_LOGE(TAG_MAIN, "Blad inicjalizacji SupabaseSync!");
+        return;
+    }
 
-    g_webServer = std::make_unique<WebServer>(g_history, g_calibration, g_flashLogger);
+    g_webServer = std::make_unique<WebServer>(g_history, g_calibration, g_flashLogger, g_supabaseSync);
     if (g_webServer->start() != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad uruchamiania serwera HTTP!");
         return;

@@ -87,9 +87,10 @@
     <div class="row">
       <button class="btn sec" id="logNowBtn">Zapisz pomiar teraz</button>
       <a class="btn sec" href="/api/logs.csv">Pobierz CSV</a>
-      <button class="btn" disabled title="Dostepne w Etapie 5B">Wyslij do Supabase (Etap 5B)</button>
+      <button class="btn" id="syncBtn" disabled>Wyslij do Supabase</button>
     </div>
     <div class="msg" id="logMsg">Automatyczny zapis do pamieci Flash odbywa sie co 60 sekund.</div>
+    <div class="msg" id="syncMsg"></div>
   </div>
 
   <div class="card">
@@ -229,6 +230,21 @@ $('logNowBtn').addEventListener('click', async () => {
   }
 });
 
+$('syncBtn').addEventListener('click', async () => {
+  $('syncBtn').disabled = true;
+  $('syncMsg').style.color = 'var(--mut)';
+  $('syncMsg').textContent = 'Wysylam polecenie synchronizacji...';
+  try {
+    const res = await fetch('/api/sync', { method: 'POST' });
+    const json = await res.json();
+    $('syncMsg').style.color = res.ok ? 'var(--acc)' : 'var(--bad)';
+    $('syncMsg').textContent = json.msg || 'Rozpoczeto.';
+  } catch (e) {
+    $('syncMsg').style.color = 'var(--warn)';
+    $('syncMsg').textContent = 'ESP32 przelaczylo kanal Wi-Fi podczas wysylki - czekam na powrot...';
+  }
+});
+
 $('calInput').addEventListener('input', () => {
   $('calBtn').disabled = ($('calInput').value.trim().toLowerCase() !== 'zapisz');
 });
@@ -285,6 +301,13 @@ async function refresh() {
     $('logInfo').textContent =
       'Lokalizacja: ' + d.loc + ' | Rekordy: ' + d.logCount +
       ' (' + d.logUsedKb + '/' + d.logTotalKb + ' KB) | Zegar: ' + clk;
+
+    $('syncBtn').disabled = d.syncRunning || d.logCount === 0;
+    $('syncBtn').textContent = d.syncRunning ? 'Wysylanie...' : ('Wyslij do Supabase (' + d.logCount + ')');
+    if (d.syncMsg) {
+      $('syncMsg').style.color = d.syncRunning ? 'var(--acc)' : (d.syncOk ? 'var(--ok)' : 'var(--bad)');
+      $('syncMsg').textContent = 'Chmura: ' + d.syncMsg;
+    }
 
     if (!locInitialized && d.loc) {
       locInitialized = true;

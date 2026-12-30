@@ -5,3 +5,4 @@ dev.sh
 .vscode/
 *.swp
 *~
+main/web/Secrets.hpp

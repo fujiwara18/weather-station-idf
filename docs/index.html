@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stacja Pogodowa ESP32 — Archiwum Pomiarów</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --acc:#38bdf8; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:980px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
+  h1 { font-size:1.35rem; margin:0; }
+  .controls { display:flex; gap:10px; align-items:center; }
+  select, button { padding:8px 12px; border-radius:8px; border:1px solid #334155; background:var(--card); color:var(--txt); font-size:.9rem; cursor:pointer; }
+  button { background:var(--acc); color:#0f172a; border:0; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .grid .card { margin-bottom:0; }
+  .lbl { font-size:.76rem; color:var(--mut); text-transform:uppercase; letter-spacing:.05em; }
+  .val { font-size:1.75rem; font-weight:700; margin-top:4px; }
+  .sub { font-size:.8rem; color:var(--mut); margin-top:2px; }
+  .chart-box { position:relative; height:320px; margin-top:10px; }
+  table { width:100%; border-collapse:collapse; font-size:.88rem; margin-top:10px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid #334155; }
+  th { color:var(--mut); font-weight:600; }
+  .status { font-size:.85rem; color:var(--mut); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Stacja Pogodowa ESP32 — Baza Pomiarów</h1>
+      <div class="status" id="status">Ładowanie danych z Supabase...</div>
+    </div>
+    <div class="controls">
+      <select id="locFilter"><option value="__all__">Wszystkie miejsca</option></select>
+      <button id="reloadBtn">Odśwież</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="lbl">Śr. temperatura</div><div class="val" id="avgT">--</div><div class="sub" id="mmT">min/max: --</div></div>
+    <div class="card"><div class="lbl">Śr. wilgotność</div><div class="val" id="avgH">--</div><div class="sub" id="mmH">min/max: --</div></div>
+    <div class="card"><div class="lbl">Śr. jakość powietrza</div><div class="val" id="avgAq">--</div><div class="sub" id="mmAq">MQ-135: --</div></div>
+    <div class="card"><div class="lbl">Liczba pomiarów</div><div class="val" id="cnt">0</div><div class="sub" id="lastSeen">Ostatni: --</div></div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Wykres w czasie</div>
+    <div class="chart-box"><canvas id="chart"></canvas></div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Porównanie lokalizacji</div>
+    <table>
+      <thead><tr><th>Miejsce</th><th>Pomiary</th><th>Śr. Temp</th><th>Śr. Wilgotność</th><th>Śr. Jakość pow.</th><th>Śr. MQ-135</th></tr></thead>
+      <tbody id="summaryBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Ostatnie 30 rekordów</div>
+    <table>
+      <thead><tr><th>Data i czas</th><th>Miejsce</th><th>Temp</th><th>Wilgotność</th><th>Ciśnienie</th><th>Powietrze</th></tr></thead>
+      <tbody id="rowsBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+// WPISZ TU SWOJE PUBLICZNE DANE Z SUPABASE (BEZ x-device-key!):
+const SUPABASE_URL = 'https://vqapftyvxcurbwhoagnu.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_HqoYuGh_CkSfmBIwQk_25g_skdl7_D4';
+
+const $ = id => document.getElementById(id);
+let allRows = [];
+let chart = null;
+
+function fmtTime(r) {
+  const iso = r.recorded_at || r.uploaded_at;
+  return iso ? new Date(iso).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '--';
+}
+
+function renderSummary(rows) {
+  const groups = {};
+  for (const r of rows) {
+    (groups[r.location] ||= []).push(r);
+  }
+  const tbody = $('summaryBody');
+  tbody.innerHTML = Object.entries(groups).map(([loc, list]) => {
+    const valid = list.filter(x => x.env_valid);
+    const avg = arr => arr.length ? (arr.reduce((a, b) => a + b, 0) / arr.length) : null;
+    const t = avg(valid.map(x => x.temp_c));
+    const h = avg(valid.map(x => x.humidity_pct));
+    const aq = avg(list.map(x => x.air_quality_pct));
+    const mv = avg(list.map(x => x.mq135_mv));
+    return `<tr>
+      <td><b>${loc}</b></td>
+      <td>${list.length}</td>
+      <td>${t !== null ? t.toFixed(1) + ' °C' : '--'}</td>
+      <td>${h !== null ? h.toFixed(1) + ' %' : '--'}</td>
+      <td>${aq !== null ? aq.toFixed(0) + ' %' : '--'}</td>
+      <td>${mv !== null ? mv.toFixed(0) + ' mV' : '--'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderFiltered() {
+  const loc = $('locFilter').value;
+  const rows = loc === '__all__' ? allRows : allRows.filter(r => r.location === loc);
+
+  $('cnt').textContent = rows.length;
+  $('lastSeen').textContent = rows.length ? ('Ostatni: ' + fmtTime(rows[rows.length - 1])) : 'Brak danych';
+
+  const valid = rows.filter(r => r.env_valid);
+  const stats = arr => arr.length ? {
+    avg: arr.reduce((a, b) => a + b, 0) / arr.length,
+    min: Math.min(...arr),
+    max: Math.max(...arr)
+  } : null;
+
+  const sT = stats(valid.map(r => r.temp_c));
+  const sH = stats(valid.map(r => r.humidity_pct));
+  const sAq = stats(rows.map(r => r.air_quality_pct));
+  const sMv = stats(rows.map(r => r.mq135_mv));
+
+  $('avgT').textContent = sT ? sT.avg.toFixed(1) + ' °C' : '--';
+  $('mmT').textContent = sT ? `min ${sT.min.toFixed(1)} / max ${sT.max.toFixed(1)} °C` : '--';
+  $('avgH').textContent = sH ? sH.avg.toFixed(1) + ' %' : '--';
+  $('mmH').textContent = sH ? `min ${sH.min.toFixed(1)} / max ${sH.max.toFixed(1)} %` : '--';
+  $('avgAq').textContent = sAq ? sAq.avg.toFixed(0) + ' %' : '--';
+  $('mmAq').textContent = sMv ? `MQ-135 śr. ${sMv.avg.toFixed(0)} mV` : '--';
+
+  const labels = rows.map(r => fmtTime(r) + (loc === '__all__' ? ` (${r.location})` : ''));
+  const hasAnyP = rows.some(r => r.has_pressure && r.pressure_hpa > 0);
+  const datasets = [
+    { label: 'Temperatura (°C)', data: rows.map(r => r.env_valid ? r.temp_c : null), borderColor: '#38bdf8', yAxisID: 'yT', tension: 0.25 },
+    { label: 'Wilgotność (%)', data: rows.map(r => r.env_valid ? r.humidity_pct : null), borderColor: '#fbbf24', yAxisID: 'yPct', tension: 0.25 },
+    { label: 'Jakość powietrza (%)', data: rows.map(r => r.air_quality_pct), borderColor: '#4ade80', yAxisID: 'yPct', tension: 0.25 }
+  ];
+  if (hasAnyP) {
+    datasets.push({ label: 'Ciśnienie (hPa)', data: rows.map(r => r.has_pressure ? r.pressure_hpa : null), borderColor: '#c084fc', yAxisID: 'yP', tension: 0.25 });
+  }
+
+  if (chart) chart.destroy();
+  chart = new Chart($('chart'), {
+    type: 'line',
+    data: { labels, datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { color: '#e2e8f0' } } },
+      scales: {
+        x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: '#1e293b' } },
+        yT: { type: 'linear', position: 'left', ticks: { color: '#38bdf8' }, grid: { color: '#334155' } },
+        yPct: { type: 'linear', position: 'right', min: 0, max: 100, ticks: { color: '#94a3b8' }, grid: { drawOnChartArea: false } },
+        ...(hasAnyP ? { yP: { type: 'linear', position: 'right', ticks: { color: '#c084fc' }, grid: { drawOnChartArea: false } } } : {})
+      }
+    }
+  });
+
+  $('rowsBody').innerHTML = rows.slice(-30).reverse().map(r => `<tr>
+    <td>${fmtTime(r)}</td>
+    <td>${r.location}</td>
+    <td>${r.env_valid ? r.temp_c.toFixed(1) + ' °C' : '--'}</td>
+    <td>${r.env_valid ? r.humidity_pct.toFixed(1) + ' %' : '--'}</td>
+    <td>${r.has_pressure ? r.pressure_hpa.toFixed(1) + ' hPa' : '--'}</td>
+    <td>${r.air_quality_pct}% (${r.mq135_mv} mV)</td>
+  </tr>`).join('');
+}
+
+async function loadData() {
+  $('status').textContent = 'Pobieranie pomiarów...';
+  try {
+    const headers = { 'apikey': SUPABASE_KEY };
+    if (SUPABASE_KEY.startsWith('eyJ')) headers['Authorization'] = 'Bearer ' + SUPABASE_KEY;
+
+    const url = `${SUPABASE_URL}/rest/v1/measurements?select=*&order=id.asc&limit=1000`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+
+    allRows = await res.json();
+    const locs = [...new Set(allRows.map(r => r.location))].sort();
+    const prev = $('locFilter').value;
+    $('locFilter').innerHTML = '<option value="__all__">Wszystkie miejsca</option>' +
+      locs.map(l => `<option value="${l}">${l}</option>`).join('');
+    if (locs.includes(prev)) $('locFilter').value = prev;
+
+    renderSummary(allRows);
+    renderFiltered();
+    $('status').textContent = `Załadowano ${allRows.length} rekordów z Supabase.`;
+  } catch (e) {
+    $('status').textContent = 'Błąd pobierania danych: ' + e.message;
+  }
+}
+
+$('locFilter').addEventListener('change', renderFiltered);
+$('reloadBtn').addEventListener('click', loadData);
+loadData();
+</script>
+</body>
+</html>

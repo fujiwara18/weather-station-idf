@@ -5,12 +5,14 @@
 #include "common/CalibrationStore.hpp"
 #include "common/FlashLogger.hpp"
 #include "common/HistoryBuffer.hpp"
+#include "web/SupabaseSync.hpp"
 
 class WebServer {
 public:
     WebServer(const HistoryBuffer<60>& history,
               CalibrationStore& calibration,
-              FlashLogger& logger);
+              FlashLogger& logger,
+              SupabaseSync& sync);
     ~WebServer();
 
     WebServer(const WebServer&) = delete;
@@ -28,9 +30,11 @@ private:
     static esp_err_t handleLocation(httpd_req_t* req);
     static esp_err_t handleLogNow(httpd_req_t* req);
     static esp_err_t handleExportCsv(httpd_req_t* req);
+    static esp_err_t handleSync(httpd_req_t* req);
 
     const HistoryBuffer<60>& history_;
     CalibrationStore& calibration_;
     FlashLogger& logger_;
+    SupabaseSync& sync_;
     httpd_handle_t server_ = nullptr;
 };

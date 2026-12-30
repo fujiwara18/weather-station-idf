@@ -18,6 +18,8 @@ class FlashLogger {
 public:
     using ChunkWriter = bool (*)(const char* data, size_t len, void* ctx);
 
+    static constexpr const char* SYNC_FILE_PATH = "/spiffs/sync.csv";
+
     FlashLogger() = default;
     ~FlashLogger();
 
@@ -30,8 +32,14 @@ public:
     esp_err_t clear();
     FlashStats getStats() const;
 
+    // Atomowo przygotowuje plik do wysylki (logs.csv -> sync.csv)
+    bool beginSync();
+    // Usuwa sync.csv po potwierdzeniu wysylki przez Supabase
+    void completeSync();
+
 private:
-    size_t countLinesUnlocked() const;
+    static size_t countLinesInFile(const char* path);
+    static bool streamSingleFile(const char* path, ChunkWriter writer, void* ctx);
 
     bool mounted_ = false;
     size_t recordCount_ = 0;
