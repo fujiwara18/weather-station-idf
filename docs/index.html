@@ -10,22 +10,28 @@
   * { box-sizing:border-box; }
   body { margin:0; padding:20px; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
   .wrap { max-width:980px; margin:0 auto; }
-  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
   h1 { font-size:1.35rem; margin:0; }
-  .controls { display:flex; gap:10px; align-items:center; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   select, button { padding:8px 12px; border-radius:8px; border:1px solid #334155; background:var(--card); color:var(--txt); font-size:.9rem; cursor:pointer; }
-  button { background:var(--acc); color:#0f172a; border:0; font-weight:600; }
+  button.primary { background:var(--acc); color:#0f172a; border:0; font-weight:600; }
+  button.nav { padding:8px 11px; font-weight:700; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .period-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:16px; }
+  .period-label { font-size:.92rem; font-weight:600; padding:6px 12px; border-radius:8px; background:var(--card); border:1px solid #334155; min-width:170px; text-align:center; }
+  .hidden { display:none; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border-radius:10px; padding:16px; margin-bottom:16px; }
   .grid .card { margin-bottom:0; }
   .lbl { font-size:.76rem; color:var(--mut); text-transform:uppercase; letter-spacing:.05em; }
   .val { font-size:1.75rem; font-weight:700; margin-top:4px; }
   .sub { font-size:.8rem; color:var(--mut); margin-top:2px; }
-  .chart-box { position:relative; height:320px; margin-top:10px; }
+  .chart-box { position:relative; height:340px; margin-top:10px; }
   table { width:100%; border-collapse:collapse; font-size:.88rem; margin-top:10px; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid #334155; }
   th { color:var(--mut); font-weight:600; }
-  .status { font-size:.85rem; color:var(--mut); }
+  .status { font-size:.85rem; color:var(--mut); margin-top:2px; }
+  .tag { font-size:.75rem; color:var(--warn); margin-left:4px; }
 </style>
 </head>
 <body>
@@ -37,9 +43,22 @@
     </div>
     <div class="controls">
       <select id="locFilter"><option value="__all__">Wszystkie miejsca</option></select>
-      <button id="reloadBtn">Odśwież</button>
+      <select id="rangeMode">
+        <option value="all">Wszystko</option>
+        <option value="day">Dzień</option>
+        <option value="week">Tydzień</option>
+        <option value="month">Miesiąc</option>
+      </select>
+      <button class="primary" id="reloadBtn">Odśwież</button>
     </div>
   </header>
+
+  <div class="period-bar hidden" id="periodBar">
+    <button class="nav" id="prevPeriod" title="Poprzedni okres">◀</button>
+    <span class="period-label" id="periodLabel">--</span>
+    <button class="nav" id="nextPeriod" title="Następny okres">▶</button>
+    <button id="latestPeriod">Ostatni z danymi</button>
+  </div>
 
   <div class="grid">
     <div class="card"><div class="lbl">Śr. temperatura</div><div class="val" id="avgT">--</div><div class="sub" id="mmT">min/max: --</div></div>
@@ -49,12 +68,12 @@
   </div>
 
   <div class="card">
-    <div class="lbl">Wykres w czasie</div>
+    <div class="lbl" id="chartTitle">Wykres w czasie</div>
     <div class="chart-box"><canvas id="chart"></canvas></div>
   </div>
 
   <div class="card">
-    <div class="lbl">Porównanie lokalizacji</div>
+    <div class="lbl">Porównanie lokalizacji (wybrany okres)</div>
     <table>
       <thead><tr><th>Miejsce</th><th>Pomiary</th><th>Śr. Temp</th><th>Śr. Wilgotność</th><th>Śr. Jakość pow.</th><th>Śr. MQ-135</th></tr></thead>
       <tbody id="summaryBody"></tbody>
@@ -62,7 +81,7 @@
   </div>
 
   <div class="card">
-    <div class="lbl">Ostatnie 30 rekordów</div>
+    <div class="lbl">Ostatnie 30 rekordów (wybrany okres)</div>
     <table>
       <thead><tr><th>Data i czas</th><th>Miejsce</th><th>Temp</th><th>Wilgotność</th><th>Ciśnienie</th><th>Powietrze</th></tr></thead>
       <tbody id="rowsBody"></tbody>
@@ -75,22 +94,109 @@
 const SUPABASE_URL = 'https://vqapftyvxcurbwhoagnu.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_HqoYuGh_CkSfmBIwQk_25g_skdl7_D4';
 
+const PAGE_SIZE = 1000;
+const MAX_ROWS = 30000;
+
 const $ = id => document.getElementById(id);
 let allRows = [];
 let chart = null;
+let anchorDate = new Date();
+let latestKnownDate = null;
 
-function fmtTime(r) {
+function effectiveMs(r) {
+  const iso = r.recorded_at || r.uploaded_at;
+  return iso ? new Date(iso).getTime() : 0;
+}
+
+function fmtFullTime(r) {
   const iso = r.recorded_at || r.uploaded_at;
   return iso ? new Date(iso).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : '--';
 }
 
+function fmtAxisTime(r, mode) {
+  const iso = r.recorded_at || r.uploaded_at;
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (mode === 'day') {
+    return d.toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' });
+  }
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}.${mm} ${hh}:${mi}`;
+}
+
+function getPeriodBounds(mode, anchor) {
+  const d = new Date(anchor);
+  if (mode === 'day') {
+    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    const label = start.toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    return { start, end, label };
+  }
+  if (mode === 'week') {
+    const dow = (d.getDay() + 6) % 7; // 0 = Poniedziałek
+    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - dow, 0, 0, 0, 0);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 7);
+    const lastDay = new Date(end);
+    lastDay.setDate(lastDay.getDate() - 1);
+    const fmt = x => x.toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit' });
+    return { start, end, label: `${fmt(start)} – ${fmt(lastDay)}.${lastDay.getFullYear()}` };
+  }
+  if (mode === 'month') {
+    const start = new Date(d.getFullYear(), d.getMonth(), 1, 0, 0, 0, 0);
+    const end = new Date(d.getFullYear(), d.getMonth() + 1, 1, 0, 0, 0, 0);
+    const raw = start.toLocaleDateString('pl-PL', { month: 'long', year: 'numeric' });
+    return { start, end, label: raw.charAt(0).toUpperCase() + raw.slice(1) };
+  }
+  return null;
+}
+
+function shiftAnchor(mode, anchor, delta) {
+  const d = new Date(anchor);
+  if (mode === 'day') d.setDate(d.getDate() + delta);
+  else if (mode === 'week') d.setDate(d.getDate() + delta * 7);
+  else if (mode === 'month') return new Date(d.getFullYear(), d.getMonth() + delta, 1);
+  return d;
+}
+
+function downsampleForChart(rows, maxPoints = 3000) {
+  if (rows.length <= maxPoints) return rows;
+  const step = Math.ceil(rows.length / maxPoints);
+  const out = [];
+  for (let i = 0; i < rows.length; i += step) {
+    const slice = rows.slice(i, i + step);
+    const mid = slice[Math.floor(slice.length / 2)];
+    const valid = slice.filter(x => x.env_valid);
+    const withP = slice.filter(x => x.has_pressure && x.pressure_hpa > 0);
+    const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+    out.push({
+      ...mid,
+      env_valid: valid.length > 0,
+      temp_c: valid.length ? avg(valid.map(x => x.temp_c)) : null,
+      humidity_pct: valid.length ? avg(valid.map(x => x.humidity_pct)) : null,
+      has_pressure: withP.length > 0,
+      pressure_hpa: withP.length ? avg(withP.map(x => x.pressure_hpa)) : null,
+      air_quality_pct: Math.round(avg(slice.map(x => x.air_quality_pct))),
+      mq135_mv: Math.round(avg(slice.map(x => x.mq135_mv)))
+    });
+  }
+  return out;
+}
+
 function renderSummary(rows) {
   const groups = {};
-  for (const r of rows) {
-    (groups[r.location] ||= []).push(r);
-  }
+  for (const r of rows) (groups[r.location] ||= []).push(r);
   const tbody = $('summaryBody');
-  tbody.innerHTML = Object.entries(groups).map(([loc, list]) => {
+  const entries = Object.entries(groups);
+  if (!entries.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--mut)">Brak pomiarów w wybranym okresie.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = entries.map(([loc, list]) => {
     const valid = list.filter(x => x.env_valid);
     const avg = arr => arr.length ? (arr.reduce((a, b) => a + b, 0) / arr.length) : null;
     const t = avg(valid.map(x => x.temp_c));
@@ -109,11 +215,14 @@ function renderSummary(rows) {
 }
 
 function renderFiltered() {
+  const mode = $('rangeMode').value;
   const loc = $('locFilter').value;
-  const rows = loc === '__all__' ? allRows : allRows.filter(r => r.location === loc);
+  const rows = (loc === '__all__' ? allRows : allRows.filter(r => r.location === loc))
+    .slice()
+    .sort((a, b) => effectiveMs(a) - effectiveMs(b));
 
   $('cnt').textContent = rows.length;
-  $('lastSeen').textContent = rows.length ? ('Ostatni: ' + fmtTime(rows[rows.length - 1])) : 'Brak danych';
+  $('lastSeen').textContent = rows.length ? ('Ostatni: ' + fmtFullTime(rows[rows.length - 1])) : 'Brak danych';
 
   const valid = rows.filter(r => r.env_valid);
   const stats = arr => arr.length ? {
@@ -134,15 +243,28 @@ function renderFiltered() {
   $('avgAq').textContent = sAq ? sAq.avg.toFixed(0) + ' %' : '--';
   $('mmAq').textContent = sMv ? `MQ-135 śr. ${sMv.avg.toFixed(0)} mV` : '--';
 
-  const labels = rows.map(r => fmtTime(r) + (loc === '__all__' ? ` (${r.location})` : ''));
-  const hasAnyP = rows.some(r => r.has_pressure && r.pressure_hpa > 0);
+  // Na wykresie pomijamy pojedyncze stare rekordy bez zegara (recorded_at === null),
+  // żeby oś czasu nigdy nie skakała wstecz.
+  const timedRows = rows.filter(r => !!r.recorded_at);
+  const skippedNoClock = rows.length - timedRows.length;
+  const sourceForChart = timedRows.length ? timedRows : rows;
+  const plotRows = downsampleForChart(sourceForChart);
+
+  $('chartTitle').textContent = skippedNoClock > 0
+    ? `Wykres w czasie (pominięto ${skippedNoClock} szt. bez zegara)`
+    : 'Wykres w czasie';
+
+  const labels = plotRows.map(r => fmtAxisTime(r, mode));
+  const hasAnyP = plotRows.some(r => r.has_pressure && r.pressure_hpa > 0);
+  const ptRadius = plotRows.length > 80 ? 0 : 2.5;
+
   const datasets = [
-    { label: 'Temperatura (°C)', data: rows.map(r => r.env_valid ? r.temp_c : null), borderColor: '#38bdf8', yAxisID: 'yT', tension: 0.25 },
-    { label: 'Wilgotność (%)', data: rows.map(r => r.env_valid ? r.humidity_pct : null), borderColor: '#fbbf24', yAxisID: 'yPct', tension: 0.25 },
-    { label: 'Jakość powietrza (%)', data: rows.map(r => r.air_quality_pct), borderColor: '#4ade80', yAxisID: 'yPct', tension: 0.25 }
+    { label: 'Temperatura (°C)', data: plotRows.map(r => r.env_valid ? r.temp_c : null), borderColor: '#38bdf8', yAxisID: 'yT', tension: 0.2, borderWidth: 2, pointRadius: ptRadius, pointHoverRadius: 5 },
+    { label: 'Wilgotność (%)', data: plotRows.map(r => r.env_valid ? r.humidity_pct : null), borderColor: '#fbbf24', yAxisID: 'yPct', tension: 0.2, borderWidth: 2, pointRadius: ptRadius, pointHoverRadius: 5 },
+    { label: 'Jakość powietrza (%)', data: plotRows.map(r => r.air_quality_pct), borderColor: '#4ade80', yAxisID: 'yPct', tension: 0.2, borderWidth: 2, pointRadius: ptRadius, pointHoverRadius: 5 }
   ];
   if (hasAnyP) {
-    datasets.push({ label: 'Ciśnienie (hPa)', data: rows.map(r => r.has_pressure ? r.pressure_hpa : null), borderColor: '#c084fc', yAxisID: 'yP', tension: 0.25 });
+    datasets.push({ label: 'Ciśnienie (hPa)', data: plotRows.map(r => r.has_pressure ? r.pressure_hpa : null), borderColor: '#c084fc', yAxisID: 'yP', tension: 0.2, borderWidth: 2, pointRadius: ptRadius, pointHoverRadius: 5 });
   }
 
   if (chart) chart.destroy();
@@ -152,10 +274,24 @@ function renderFiltered() {
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      animation: false,
       interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { labels: { color: '#e2e8f0' } } },
+      plugins: {
+        legend: { labels: { color: '#e2e8f0' } },
+        tooltip: {
+          callbacks: {
+            title: items => {
+              const row = plotRows[items[0].dataIndex];
+              return `${fmtFullTime(row)} — ${row.location}`;
+            }
+          }
+        }
+      },
       scales: {
-        x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: '#1e293b' } },
+        x: {
+          ticks: { color: '#94a3b8', maxTicksLimit: 8, maxRotation: 0, autoSkip: true },
+          grid: { color: '#1e293b' }
+        },
         yT: { type: 'linear', position: 'left', ticks: { color: '#38bdf8' }, grid: { color: '#334155' } },
         yPct: { type: 'linear', position: 'right', min: 0, max: 100, ticks: { color: '#94a3b8' }, grid: { drawOnChartArea: false } },
         ...(hasAnyP ? { yP: { type: 'linear', position: 'right', ticks: { color: '#c084fc' }, grid: { drawOnChartArea: false } } } : {})
@@ -163,27 +299,68 @@ function renderFiltered() {
     }
   });
 
-  $('rowsBody').innerHTML = rows.slice(-30).reverse().map(r => `<tr>
-    <td>${fmtTime(r)}</td>
+  const last30 = rows.slice(-30).reverse();
+  $('rowsBody').innerHTML = last30.length ? last30.map(r => `<tr>
+    <td>${fmtFullTime(r)}${r.recorded_at ? '' : '<span class="tag">(czas wysyłki)</span>'}</td>
     <td>${r.location}</td>
     <td>${r.env_valid ? r.temp_c.toFixed(1) + ' °C' : '--'}</td>
     <td>${r.env_valid ? r.humidity_pct.toFixed(1) + ' %' : '--'}</td>
     <td>${r.has_pressure ? r.pressure_hpa.toFixed(1) + ' hPa' : '--'}</td>
     <td>${r.air_quality_pct}% (${r.mq135_mv} mV)</td>
-  </tr>`).join('');
+  </tr>`).join('') : '<tr><td colspan="6" style="color:var(--mut)">Brak rekordów w wybranym okresie.</td></tr>';
+}
+
+function updatePeriodBar() {
+  const mode = $('rangeMode').value;
+  if (mode === 'all') {
+    $('periodBar').classList.add('hidden');
+    return;
+  }
+  $('periodBar').classList.remove('hidden');
+  const bounds = getPeriodBounds(mode, anchorDate);
+  $('periodLabel').textContent = bounds.label;
 }
 
 async function loadData() {
-  $('status').textContent = 'Pobieranie pomiarów...';
+  const mode = $('rangeMode').value;
+  updatePeriodBar();
+  $('reloadBtn').disabled = true;
+  $('status').textContent = 'Pobieranie pomiarów z Supabase...';
+
   try {
     const headers = { 'apikey': SUPABASE_KEY };
     if (SUPABASE_KEY.startsWith('eyJ')) headers['Authorization'] = 'Bearer ' + SUPABASE_KEY;
 
-    const url = `${SUPABASE_URL}/rest/v1/measurements?select=*&order=id.asc&limit=1000`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    let query = 'select=*&order=id.asc';
+    const bounds = getPeriodBounds(mode, anchorDate);
+    if (bounds) {
+      query += `&recorded_at=gte.${encodeURIComponent(bounds.start.toISOString())}`;
+      query += `&recorded_at=lt.${encodeURIComponent(bounds.end.toISOString())}`;
+    }
 
-    allRows = await res.json();
+    const collected = [];
+    for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
+      const url = `${SUPABASE_URL}/rest/v1/measurements?${query}&limit=${PAGE_SIZE}&offset=${offset}`;
+      const res = await fetch(url, { headers, cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+
+      const chunk = await res.json();
+      collected.push(...chunk);
+      $('status').textContent = `Pobieranie danych... (${collected.length})`;
+      if (chunk.length < PAGE_SIZE) break;
+    }
+
+    allRows = collected;
+
+    // Zapamiętujemy datę najnowszego pomiaru z poprawnym zegarem
+    for (let i = allRows.length - 1; i >= 0; i--) {
+      if (allRows[i].recorded_at) {
+        const dt = new Date(allRows[i].recorded_at);
+        if (!latestKnownDate || dt > latestKnownDate) latestKnownDate = dt;
+        break;
+      }
+    }
+
     const locs = [...new Set(allRows.map(r => r.location))].sort();
     const prev = $('locFilter').value;
     $('locFilter').innerHTML = '<option value="__all__">Wszystkie miejsca</option>' +
@@ -192,14 +369,40 @@ async function loadData() {
 
     renderSummary(allRows);
     renderFiltered();
-    $('status').textContent = `Załadowano ${allRows.length} rekordów z Supabase.`;
+    const suffix = bounds ? ` (${bounds.label})` : '';
+    $('status').textContent = `Załadowano ${allRows.length} rekordów z Supabase${suffix}.`;
   } catch (e) {
     $('status').textContent = 'Błąd pobierania danych: ' + e.message;
+  } finally {
+    $('reloadBtn').disabled = false;
   }
 }
 
 $('locFilter').addEventListener('change', renderFiltered);
 $('reloadBtn').addEventListener('click', loadData);
+
+$('rangeMode').addEventListener('change', () => {
+  if ($('rangeMode').value !== 'all' && latestKnownDate) {
+    anchorDate = new Date(latestKnownDate);
+  }
+  loadData();
+});
+
+$('prevPeriod').addEventListener('click', () => {
+  anchorDate = shiftAnchor($('rangeMode').value, anchorDate, -1);
+  loadData();
+});
+
+$('nextPeriod').addEventListener('click', () => {
+  anchorDate = shiftAnchor($('rangeMode').value, anchorDate, 1);
+  loadData();
+});
+
+$('latestPeriod').addEventListener('click', () => {
+  anchorDate = latestKnownDate ? new Date(latestKnownDate) : new Date();
+  loadData();
+});
+
 loadData();
 </script>
 </body>
