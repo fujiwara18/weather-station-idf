@@ -4,6 +4,7 @@ idf_component_register(
         "common/CalibrationStore.cpp"
         "common/FlashLogger.cpp"
         "common/I2cBus.cpp"
+        "sensors/Bme280Sensor.cpp"
         "sensors/Dht11Sensor.cpp"
         "sensors/Mq135Sensor.cpp"
         "display/OledDisplay.cpp"

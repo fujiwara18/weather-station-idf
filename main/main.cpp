@@ -18,12 +18,13 @@
 #include "common/I2cBus.hpp"
 #include "common/Types.hpp"
 #include "display/OledDisplay.hpp"
+#include "sensors/Bme280Sensor.hpp"
 #include "sensors/Dht11Sensor.hpp"
 #include "sensors/IEnvSensor.hpp"
 #include "sensors/Mq135Sensor.hpp"
+#include "web/SupabaseSync.hpp"
 #include "web/WebServer.hpp"
 #include "web/WifiAp.hpp"
-#include "web/SupabaseSync.hpp"
 
 namespace {
 
@@ -36,6 +37,7 @@ constexpr adc_channel_t MQ135_ADC_CH = ADC_CHANNEL_6; // GPIO 34 (ADC1)
 constexpr gpio_num_t I2C_SDA_PIN = GPIO_NUM_21;
 constexpr gpio_num_t I2C_SCL_PIN = GPIO_NUM_22;
 constexpr uint8_t OLED_I2C_ADDR = 0x3C;
+constexpr uint8_t BME280_I2C_ADDR = 0x76;
 
 constexpr const char* WIFI_AP_SSID = "Stacja-Pogodowa-ESP32";
 constexpr const char* WIFI_AP_PASS = "Stacja1234"; // min. 8 znakow
@@ -50,12 +52,20 @@ SupabaseSync g_supabaseSync(g_flashLogger);
 std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
-    std::unique_ptr<IEnvSensor> envSensor = std::make_unique<Dht11Sensor>(DHT_PIN);
-    Mq135Sensor mq135(MQ135_ADC_CH, 2.0f);
-
-    if (envSensor->init() != ESP_OK) {
-        ESP_LOGE(TAG_SENS, "Blad inicjalizacji %s", envSensor->name());
+    std::unique_ptr<IEnvSensor> envSensor;
+    auto bme = std::make_unique<Bme280Sensor>(g_i2cBus, BME280_I2C_ADDR);
+    if (bme->init() == ESP_OK) {
+        envSensor = std::move(bme);
+        ESP_LOGI(TAG_SENS, "Aktywny czujnik srodowiskowy: %s", envSensor->name());
+    } else {
+        ESP_LOGW(TAG_SENS, "BME280 niedostepny - przelaczam awaryjnie na DHT11");
+        envSensor = std::make_unique<Dht11Sensor>(DHT_PIN);
+        if (envSensor->init() != ESP_OK) {
+            ESP_LOGE(TAG_SENS, "Blad inicjalizacji %s", envSensor->name());
+        }
     }
+
+    Mq135Sensor mq135(MQ135_ADC_CH, 2.0f);
     if (mq135.init() != ESP_OK) {
         ESP_LOGE(TAG_SENS, "Blad inicjalizacji MQ-135");
     }
@@ -115,9 +125,18 @@ void renderScreen(OledDisplay& oled, const SensorData& d) {
 
     std::snprintf(line, sizeof(line), "192.168.4.1  %" PRIu32 "S", d.uptimeSec);
     oled.drawText(0, 0, line, 1);
-    oled.drawHLine(0, 10, OledDisplay::WIDTH);
+    oled.drawHLine(0, 9, OledDisplay::WIDTH);
 
-    if (d.envValid) {
+    if (d.envValid && d.hasPressure) {
+        std::snprintf(line, sizeof(line), "T:%.1f C", d.temperatureC);
+        oled.drawText(0, 13, line, 2);
+
+        std::snprintf(line, sizeof(line), "H:%.1f %%", d.humidityPct);
+        oled.drawText(0, 31, line, 1);
+
+        std::snprintf(line, sizeof(line), "P:%.1f HPA", d.pressureHpa);
+        oled.drawText(0, 42, line, 1);
+    } else if (d.envValid) {
         std::snprintf(line, sizeof(line), "T:%.1f C", d.temperatureC);
         oled.drawText(0, 16, line, 2);
 
@@ -151,14 +170,26 @@ void displayTask(void* /*pvParameters*/) {
     SensorData received{};
     while (true) {
         if (xQueueReceive(g_sensorQueue, &received, portMAX_DELAY) == pdPASS) {
-            ESP_LOGI(TAG_DISP,
-                     "T=%.1f C | H=%.1f %% | AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
-                     received.temperatureC,
-                     received.humidityPct,
-                     airQualityLabel(received.airQualityLevel),
-                     received.airQualityPct,
-                     received.airQualityMv,
-                     esp_get_free_heap_size());
+            if (received.hasPressure) {
+                ESP_LOGI(TAG_DISP,
+                         "T=%.1f C | H=%.1f %% | P=%.1f hPa | AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
+                         received.temperatureC,
+                         received.humidityPct,
+                         received.pressureHpa,
+                         airQualityLabel(received.airQualityLevel),
+                         received.airQualityPct,
+                         received.airQualityMv,
+                         esp_get_free_heap_size());
+            } else {
+                ESP_LOGI(TAG_DISP,
+                         "T=%.1f C | H=%.1f %% | AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
+                         received.temperatureC,
+                         received.humidityPct,
+                         airQualityLabel(received.airQualityLevel),
+                         received.airQualityPct,
+                         received.airQualityMv,
+                         esp_get_free_heap_size());
+            }
 
             if (oledReady) {
                 renderScreen(*oled, received);
@@ -170,7 +201,7 @@ void displayTask(void* /*pvParameters*/) {
 } // namespace
 
 extern "C" void app_main(void) {
-    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 5A: SPIFFS Logger + Czas + Lokalizacja)");
+    ESP_LOGI(TAG_MAIN, "Start stacji pogodowej (Etap 6: BME280 + OLED + SPIFFS + Supabase)");
 
     if (g_i2cBus.init(I2C_SDA_PIN, I2C_SCL_PIN) != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad inicjalizacji magistrali I2C!");
@@ -191,13 +222,14 @@ extern "C" void app_main(void) {
     if (g_flashLogger.init() != ESP_OK) {
         ESP_LOGW(TAG_MAIN, "SPIFFS niedostepny - rejestrator offline wylaczony");
     }
-    
+
     if (!g_supabaseSync.init()) {
         ESP_LOGE(TAG_MAIN, "Blad inicjalizacji SupabaseSync!");
         return;
     }
 
-    g_webServer = std::make_unique<WebServer>(g_history, g_calibration, g_flashLogger, g_supabaseSync);
+    g_webServer = std::make_unique<WebServer>(
+        g_history, g_calibration, g_flashLogger, g_supabaseSync);
     if (g_webServer->start() != ESP_OK) {
         ESP_LOGE(TAG_MAIN, "Blad uruchamiania serwera HTTP!");
         return;
