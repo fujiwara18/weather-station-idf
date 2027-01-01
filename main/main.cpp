@@ -52,17 +52,22 @@ SupabaseSync g_supabaseSync(g_flashLogger);
 std::unique_ptr<WebServer> g_webServer;
 
 void sensorTask(void* /*pvParameters*/) {
-    std::unique_ptr<IEnvSensor> envSensor;
-    auto bme = std::make_unique<Bme280Sensor>(g_i2cBus, BME280_I2C_ADDR);
-    if (bme->init() == ESP_OK) {
-        envSensor = std::move(bme);
-        ESP_LOGI(TAG_SENS, "Aktywny czujnik srodowiskowy: %s", envSensor->name());
+    // Oba czujniki pracuja rownolegle: BME280 (I2C) jako glowny, DHT11 (GPIO 4)
+    // jako porownawczy i awaryjny fallback dla temperatury/wilgotnosci.
+    Bme280Sensor bme(g_i2cBus, BME280_I2C_ADDR);
+    const bool bmeReady = (bme.init() == ESP_OK);
+    if (bmeReady) {
+        ESP_LOGI(TAG_SENS, "Aktywny czujnik glowny: %s", bme.name());
     } else {
-        ESP_LOGW(TAG_SENS, "BME280 niedostepny - przelaczam awaryjnie na DHT11");
-        envSensor = std::make_unique<Dht11Sensor>(DHT_PIN);
-        if (envSensor->init() != ESP_OK) {
-            ESP_LOGE(TAG_SENS, "Blad inicjalizacji %s", envSensor->name());
-        }
+        ESP_LOGW(TAG_SENS, "BME280 niedostepny - DHT11 bedzie awaryjnym zrodlem T/H");
+    }
+
+    Dht11Sensor dht(DHT_PIN);
+    const bool dhtReady = (dht.init() == ESP_OK);
+    if (dhtReady) {
+        ESP_LOGI(TAG_SENS, "Aktywny czujnik porownawczy: %s", dht.name());
+    } else {
+        ESP_LOGE(TAG_SENS, "Blad inicjalizacji %s", dht.name());
     }
 
     Mq135Sensor mq135(MQ135_ADC_CH, 2.0f);
@@ -81,16 +86,40 @@ void sensorTask(void* /*pvParameters*/) {
         const int64_t nowUs = esp_timer_get_time();
         data.uptimeSec = static_cast<uint32_t>(nowUs / 1'000'000ULL);
 
-        EnvReading env{};
-        esp_err_t envErr = envSensor->read(env);
-        if (envErr == ESP_OK) {
-            data.temperatureC = env.temperatureC;
-            data.humidityPct = env.humidityPct;
-            data.pressureHpa = env.pressureHpa;
-            data.hasPressure = env.hasPressure;
+        // 1) BME280 (I2C) - blokada magistrali realizowana wewnatrz sterownika
+        if (bmeReady) {
+            EnvReading env{};
+            const esp_err_t err = bme.read(env);
+            if (err == ESP_OK) {
+                data.temperatureC = env.temperatureC;
+                data.humidityPct = env.humidityPct;
+                data.pressureHpa = env.pressureHpa;
+                data.hasPressure = env.hasPressure;
+                data.envValid = true;
+                data.bmeValid = true;
+            } else {
+                ESP_LOGW(TAG_SENS, "Blad odczytu %s: %s", bme.name(), esp_err_to_name(err));
+            }
+        }
+
+        // 2) DHT11 (GPIO 4) - zawsze odczytywany niezaleznie od BME280
+        if (dhtReady) {
+            EnvReading env{};
+            const esp_err_t err = dht.read(env);
+            if (err == ESP_OK) {
+                data.dhtTemperatureC = env.temperatureC;
+                data.dhtHumidityPct = env.humidityPct;
+                data.dhtValid = true;
+            } else {
+                ESP_LOGW(TAG_SENS, "Blad odczytu %s: %s", dht.name(), esp_err_to_name(err));
+            }
+        }
+
+        // 3) Fallback: brak BME280 -> glowne pola T/H z DHT11 (SPIFFS/OLED/Supabase bez zmian)
+        if (!data.bmeValid && data.dhtValid) {
+            data.temperatureC = data.dhtTemperatureC;
+            data.humidityPct = data.dhtHumidityPct;
             data.envValid = true;
-        } else {
-            ESP_LOGW(TAG_SENS, "Blad odczytu %s: %s", envSensor->name(), esp_err_to_name(envErr));
         }
 
         Mq135Reading mq{};
@@ -170,7 +199,20 @@ void displayTask(void* /*pvParameters*/) {
     SensorData received{};
     while (true) {
         if (xQueueReceive(g_sensorQueue, &received, portMAX_DELAY) == pdPASS) {
-            if (received.hasPressure) {
+            if (received.bmeValid && received.dhtValid) {
+                ESP_LOGI(TAG_DISP,
+                         "T=%.1f C | H=%.1f %% | P=%.1f hPa | DHT11: T=%.1f C H=%.0f %% | "
+                         "AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
+                         received.temperatureC,
+                         received.humidityPct,
+                         received.pressureHpa,
+                         received.dhtTemperatureC,
+                         received.dhtHumidityPct,
+                         airQualityLabel(received.airQualityLevel),
+                         received.airQualityPct,
+                         received.airQualityMv,
+                         esp_get_free_heap_size());
+            } else if (received.hasPressure) {
                 ESP_LOGI(TAG_DISP,
                          "T=%.1f C | H=%.1f %% | P=%.1f hPa | AIR=%s (%d%%, %d mV) | heap=%" PRIu32 "B",
                          received.temperatureC,

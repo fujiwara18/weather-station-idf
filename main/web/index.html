@@ -24,6 +24,12 @@
   .toggle input { margin:0; accent-color:var(--acc); }
   .toggle.disabled { opacity:.45; cursor:default; }
   .dot { display:inline-block; width:10px; height:10px; border-radius:50%; }
+  .dash { display:inline-block; width:16px; height:0; border-top:2px dashed; vertical-align:middle; }
+  .cmp { width:100%; border-collapse:collapse; margin-top:8px; font-size:.9rem; font-variant-numeric:tabular-nums; }
+  .cmp th, .cmp td { padding:8px 6px; text-align:right; border-bottom:1px solid #334155; }
+  .cmp th:first-child, .cmp td:first-child { text-align:left; }
+  .cmp th { font-size:.72rem; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; font-weight:600; }
+  .cmp tr.delta td { font-weight:700; border-bottom:0; }
   .row { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; align-items:center; }
   .row input, .row select { flex:1; min-width:170px; padding:9px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--txt); font-size:.9rem; }
   .btn { padding:9px 14px; border-radius:8px; border:0; background:var(--acc); color:#0f172a; font-weight:600; font-size:.9rem; cursor:pointer; text-decoration:none; display:inline-block; }
@@ -44,7 +50,7 @@
     <div class="card">
       <div class="lbl">Temperatura</div>
       <div class="val" id="temp">--.- C</div>
-      <div class="sub">Czujnik srodowiskowy</div>
+      <div class="sub" id="tempSrc">Czujnik srodowiskowy</div>
     </div>
     <div class="card">
       <div class="lbl">Wilgotnosc</div>
@@ -63,11 +69,27 @@
     <canvas id="chart" width="720" height="240"></canvas>
     <div class="legend">
       <label class="toggle"><input type="checkbox" id="chkT" checked><i class="dot" style="background:#38bdf8"></i>Temp (C)</label>
+      <label class="toggle disabled" id="lblDhtT"><input type="checkbox" id="chkDhtT" checked disabled><i class="dash" style="border-color:#f472b6"></i><span id="txtDhtT">Temp DHT11 (brak)</span></label>
       <label class="toggle"><input type="checkbox" id="chkH" checked><i class="dot" style="background:#fbbf24"></i>Wilgotnosc (%)</label>
       <label class="toggle"><input type="checkbox" id="chkAq" checked><i class="dot" style="background:#4ade80"></i>Powietrze (%)</label>
       <label class="toggle disabled" id="lblP"><input type="checkbox" id="chkP" checked disabled><i class="dot" style="background:#c084fc"></i><span id="txtP">Cisnienie (brak BME280)</span></label>
       <span style="margin-left:auto" id="uptime">Uptime: 0 s</span>
     </div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Porównanie czujników: BME280 vs DHT11</div>
+    <table class="cmp">
+      <thead>
+        <tr><th>Czujnik</th><th>Temperatura</th><th>Wilgotnosc</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>BME280 (I2C)</td><td id="cmpBmeT">--.- C</td><td id="cmpBmeH">--.- %</td><td id="cmpBmeS">--</td></tr>
+        <tr><td>DHT11 (GPIO 4)</td><td id="cmpDhtT">--.- C</td><td id="cmpDhtH">--.- %</td><td id="cmpDhtS">--</td></tr>
+        <tr class="delta"><td>Roznica (BME280 &minus; DHT11)</td><td id="cmpDT">&Delta;T --</td><td id="cmpDH">&Delta;H --</td><td id="cmpDS">--</td></tr>
+      </tbody>
+    </table>
+    <div class="sub" style="margin-top:8px">Dokladnosc DHT11: &plusmn;2 C / &plusmn;5 % RH, BME280: &plusmn;1 C / &plusmn;3 % RH. Rozjazd w tych granicach jest normalny.</div>
   </div>
 
   <div class="card">
@@ -117,42 +139,80 @@ async function syncPhoneTime() {
   } catch (e) {}
 }
 
+function fmtHpa(v) {
+  return (Number.isInteger(v) ? String(v) : v.toFixed(1)) + ' hPa';
+}
+
 function drawChart(data) {
   const c = $('chart'), ctx = c.getContext('2d');
-  const w = c.width, h = c.height, padL = 42, padR = 40, padY = 24;
+  const w = c.width, h = c.height, padL = 42, padY = 24;
+  const GAP = 6, TICK = 4;
   ctx.clearRect(0, 0, w, h);
+  ctx.font = '11px system-ui';
+  ctx.textAlign = 'left';
+
+  const hist = (data && data.history) ? data.history : [];
+  const hasP = !!(data && data.latest && data.latest.hasP);
+  const showPct = $('chkH').checked || $('chkAq').checked;
+
+  // Cisnienie: zakres i etykiety osi hPa liczone przed layoutem (potrzebne do padR)
+  const press = hist.map(p => p.p).filter(v => v > 0);
+  const showP = hasP && $('chkP').checked && hist.length >= 2 && press.length >= 2;
+  let pMin = 0, pMax = 0, pLabels = [];
+  if (showP) {
+    pMin = Math.floor(Math.min(...press) - 1);
+    pMax = Math.ceil(Math.max(...press) + 1);
+    pLabels = [fmtHpa(pMax), fmtHpa((pMax + pMin) / 2), fmtHpa(pMin)];
+  }
+
+  // Dynamiczny prawy margines: [wykres] GAP [100%] GAP [os hPa | tick | etykiety hPa]
+  const pctW = showPct ? Math.ceil(ctx.measureText('100%').width) + GAP : 0;
+  const pLblW = showP ? Math.ceil(Math.max(...pLabels.map(s => ctx.measureText(s).width))) : 0;
+  const pW = showP ? TICK + 3 + pLblW + 4 : 0;
+  const padR = Math.max(12, GAP + pctW + pW);
+  const plotR = w - padR, plotW = plotR - padL, plotH = h - 2 * padY;
 
   ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
-    const y = padY + (h - 2 * padY) * (i / 4);
-    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    const y = padY + plotH * (i / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(plotR, y); ctx.stroke();
   }
 
-  const hist = (data && data.history) ? data.history : [];
   if (hist.length < 2) return;
 
-  const hasP = !!(data.latest && data.latest.hasP);
-  const plot = (vals, minV, span, color) => {
+  const xAt = i => padL + plotW * (i / (hist.length - 1));
+  const yAt = (v, minV, span) => (h - padY) - plotH * ((v - minV) / span);
+  // Wartosci null/NaN przerywaja linie (np. brak odczytu DHT11 w danej probce)
+  const plot = (vals, minV, span, color, dash) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
+    ctx.setLineDash(dash || []);
     ctx.beginPath();
+    let pen = false;
     vals.forEach((v, i) => {
-      const x = padL + (w - padL - padR) * (i / (vals.length - 1));
-      const y = (h - padY) - (h - 2 * padY) * ((v - minV) / span);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (v === null || !isFinite(v)) { pen = false; return; }
+      const x = xAt(i), y = yAt(v, minV, span);
+      if (!pen) { ctx.moveTo(x, y); pen = true; } else { ctx.lineTo(x, y); }
     });
     ctx.stroke();
+    ctx.setLineDash([]);
   };
 
-  ctx.font = '11px system-ui';
-
-  if ($('chkT').checked) {
-    const temps = hist.map(p => p.t);
-    const tMin = Math.floor(Math.min(...temps) - 1);
-    const tMax = Math.ceil(Math.max(...temps) + 1);
-    plot(temps, tMin, Math.max(1, tMax - tMin), '#38bdf8');
-    ctx.fillStyle = '#38bdf8';
+  // Temperatura BME280 (glowna) + DHT11 (przerywana) we wspolnej skali
+  const showT = $('chkT').checked;
+  const showDhtT = $('chkDhtT').checked && !$('chkDhtT').disabled;
+  const temps = hist.map(p => p.t);
+  const dhtTemps = hist.map(p => p.dhtValid ? p.dhtT : null);
+  const dhtVals = dhtTemps.filter(v => v !== null);
+  const scaleSet = (showT ? temps : []).concat(showDhtT ? dhtVals : []);
+  if (scaleSet.length > 0) {
+    const tMin = Math.floor(Math.min(...scaleSet) - 1);
+    const tMax = Math.ceil(Math.max(...scaleSet) + 1);
+    const tSpan = Math.max(1, tMax - tMin);
+    if (showT) plot(temps, tMin, tSpan, '#38bdf8');
+    if (showDhtT && dhtVals.length > 0) plot(dhtTemps, tMin, tSpan, '#f472b6', [6, 4]);
+    ctx.fillStyle = showT ? '#38bdf8' : '#f472b6';
     ctx.fillText(tMax + ' C', 4, padY + 4);
     ctx.fillText(tMin + ' C', 4, h - padY + 4);
   }
@@ -160,25 +220,68 @@ function drawChart(data) {
   if ($('chkH').checked) plot(hist.map(p => p.h), 0, 100, '#fbbf24');
   if ($('chkAq').checked) plot(hist.map(p => p.aqPct), 0, 100, '#4ade80');
 
-  if ($('chkH').checked || $('chkAq').checked) {
+  if (showPct) {
+    const xPct = plotR + GAP;
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('100%', w - 36, padY + 4);
-    ctx.fillText('50%', w - 30, h / 2 + 4);
-    ctx.fillText('0%', w - 24, h - padY + 4);
+    ctx.fillText('100%', xPct, padY + 4);
+    ctx.fillText('50%', xPct, h / 2 + 4);
+    ctx.fillText('0%', xPct, h - padY + 4);
   }
 
-  if (hasP && $('chkP').checked) {
-    const press = hist.map(p => p.p).filter(v => v > 0);
-    if (press.length >= 2) {
-      const pMin = Math.floor(Math.min(...press) - 1);
-      const pMax = Math.ceil(Math.max(...press) + 1);
-      plot(hist.map(p => p.p), pMin, Math.max(1, pMax - pMin), '#c084fc');
-      $('txtP').textContent = 'Cisnienie (' + pMin + '-' + pMax + ' hPa)';
-    }
+  if (showP) {
+    const pSpan = Math.max(1, pMax - pMin);
+    plot(hist.map(p => p.p > 0 ? p.p : null), pMin, pSpan, '#c084fc');
+
+    // Druga os Y (hPa) na prawo od etykiet procentowych
+    const ax = plotR + GAP + pctW;
+    const ys = [padY, h / 2, h - padY];
+    ctx.strokeStyle = '#c084fc';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(ax, padY); ctx.lineTo(ax, h - padY);
+    ys.forEach(y => { ctx.moveTo(ax, y); ctx.lineTo(ax + TICK, y); });
+    ctx.stroke();
+
+    ctx.fillStyle = '#c084fc';
+    pLabels.forEach((s, i) => ctx.fillText(s, ax + TICK + 3, ys[i] + 4));
+    $('txtP').textContent = 'Cisnienie (' + pMin + '-' + pMax + ' hPa)';
   }
 }
 
-['chkT', 'chkH', 'chkAq', 'chkP'].forEach(id => {
+function setCell(id, text, color) {
+  const el = $(id);
+  el.textContent = text;
+  el.style.color = color || '';
+}
+
+function updateCompare(d) {
+  const bOk = !!d.bmeValid, dOk = !!d.dhtValid;
+  setCell('cmpBmeT', bOk ? d.t.toFixed(1) + ' C' : '--.- C');
+  setCell('cmpBmeH', bOk ? d.h.toFixed(1) + ' %' : '--.- %');
+  setCell('cmpBmeS', bOk ? 'OK' : 'brak odczytu', bOk ? 'var(--ok)' : 'var(--bad)');
+  setCell('cmpDhtT', dOk ? d.dhtT.toFixed(1) + ' C' : '--.- C');
+  setCell('cmpDhtH', dOk ? d.dhtH.toFixed(1) + ' %' : '--.- %');
+  setCell('cmpDhtS', dOk ? (bOk ? 'OK' : 'OK (zrodlo awaryjne)') : 'brak odczytu',
+          dOk ? 'var(--ok)' : 'var(--bad)');
+
+  if (bOk && dOk) {
+    const dT = d.t - d.dhtT, dH = d.h - d.dhtH;
+    const sgn = v => (v > 0 ? '+' : '');
+    const lvl = (a, ok, warn) => a <= ok ? 'var(--ok)' : (a <= warn ? 'var(--warn)' : 'var(--bad)');
+    const cT = lvl(Math.abs(dT), 1, 2), cH = lvl(Math.abs(dH), 5, 10);
+    setCell('cmpDT', '\u0394T ' + sgn(dT) + dT.toFixed(1) + ' C', cT);
+    setCell('cmpDH', '\u0394H ' + sgn(dH) + dH.toFixed(1) + ' %', cH);
+    const worst = (cT === 'var(--bad)' || cH === 'var(--bad)') ? 'var(--bad)'
+                : ((cT === 'var(--warn)' || cH === 'var(--warn)') ? 'var(--warn)' : 'var(--ok)');
+    setCell('cmpDS', worst === 'var(--ok)' ? 'zgodne' : (worst === 'var(--warn)' ? 'maly rozjazd' : 'duzy rozjazd'), worst);
+  } else {
+    setCell('cmpDT', '\u0394T --');
+    setCell('cmpDH', '\u0394H --');
+    setCell('cmpDS', 'brak porownania', 'var(--mut)');
+  }
+}
+
+['chkT', 'chkDhtT', 'chkH', 'chkAq', 'chkP'].forEach(id => {
   $(id).addEventListener('change', () => { if (lastData) drawChart(lastData); });
 });
 
@@ -288,6 +391,14 @@ async function refresh() {
     $('chkP').disabled = !d.hasP;
     $('lblP').classList.toggle('disabled', !d.hasP);
     if (!d.hasP) $('txtP').textContent = 'Cisnienie (brak BME280)';
+
+    const hasDht = !!d.dhtValid || (data.history || []).some(p => p.dhtValid);
+    $('chkDhtT').disabled = !hasDht;
+    $('lblDhtT').classList.toggle('disabled', !hasDht);
+    $('txtDhtT').textContent = hasDht ? 'Temp DHT11 (C)' : 'Temp DHT11 (brak)';
+    $('tempSrc').textContent = d.bmeValid ? 'Czujnik: BME280'
+      : (d.dhtValid ? 'Czujnik: DHT11 (awaryjnie)' : 'Czujnik: brak odczytu');
+    updateCompare(d);
 
     const aqEl = $('aq');
     aqEl.textContent = d.aqPct + ' %';

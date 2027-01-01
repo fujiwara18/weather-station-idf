@@ -67,10 +67,14 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
     const time_t now = std::time(nullptr);
     const bool timeSynced = (now >= 1700000000);
 
+    // Naglowek "latest" ~700 B + do 60 punktow historii po ~110 B kazdy
+    // (t,h,p,aqPct,up + dhtValid,dhtT,dhtH) -> jedna alokacja bez realokacji.
+    constexpr size_t JSON_HEADER_RESERVE = 768;
+    constexpr size_t JSON_POINT_RESERVE = 112;
     std::string json;
-    json.reserve(6000);
+    json.reserve(JSON_HEADER_RESERVE + samples.size() * JSON_POINT_RESERVE);
 
-    char buf[640];
+    char buf[768];
     if (count > 0) {
         const SensorData& d = samples[count - 1];
         std::snprintf(
@@ -79,7 +83,8 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
             "\"aqPct\":%d,\"aqLabel\":\"%s\",\"aqMv\":%d,\"aqBaseMv\":%d,\"aqCal\":%s,"
             "\"up\":%" PRIu32 ",\"loc\":\"%s\",\"timeSynced\":%s,\"epoch\":%" PRId64 ","
             "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu,"
-            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\"},\"history\":[",
+            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\","
+            "\"bmeValid\":%s,\"dhtValid\":%s,\"dhtT\":%.1f,\"dhtH\":%.1f},\"history\":[",
             d.temperatureC, d.humidityPct, d.pressureHpa,
             d.hasPressure ? "true" : "false",
             d.envValid ? "true" : "false",
@@ -89,7 +94,10 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
             stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024,
             syncSt.running ? "true" : "false",
             syncSt.lastOk ? "true" : "false",
-            syncSt.message.c_str());
+            syncSt.message.c_str(),
+            d.bmeValid ? "true" : "false",
+            d.dhtValid ? "true" : "false",
+            d.dhtTemperatureC, d.dhtHumidityPct);
     } else {
         std::snprintf(
             buf, sizeof(buf),
@@ -97,7 +105,8 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
             "\"aqPct\":0,\"aqLabel\":\"BRAK\",\"aqMv\":0,\"aqBaseMv\":%d,\"aqCal\":%s,"
             "\"up\":0,\"loc\":\"%s\",\"timeSynced\":%s,\"epoch\":%" PRId64 ","
             "\"logCount\":%zu,\"logUsedKb\":%zu,\"logTotalKb\":%zu,"
-            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\"},\"history\":[",
+            "\"syncRunning\":%s,\"syncOk\":%s,\"syncMsg\":\"%s\","
+            "\"bmeValid\":false,\"dhtValid\":false,\"dhtT\":0,\"dhtH\":0},\"history\":[",
             baseMv, isCal ? "true" : "false",
             loc.c_str(), timeSynced ? "true" : "false", static_cast<int64_t>(now),
             stats.recordCount, stats.usedBytes / 1024, stats.totalBytes / 1024,
@@ -111,9 +120,11 @@ esp_err_t WebServer::handleData(httpd_req_t* req) {
         const SensorData& s = samples[i];
         std::snprintf(
             buf, sizeof(buf),
-            "%s{\"t\":%.1f,\"h\":%.1f,\"p\":%.1f,\"aqPct\":%d,\"up\":%" PRIu32 "}",
+            "%s{\"t\":%.1f,\"h\":%.1f,\"p\":%.1f,\"aqPct\":%d,\"up\":%" PRIu32 ","
+            "\"dhtValid\":%s,\"dhtT\":%.1f,\"dhtH\":%.1f}",
             (i > 0) ? "," : "",
-            s.temperatureC, s.humidityPct, s.pressureHpa, s.airQualityPct, s.uptimeSec);
+            s.temperatureC, s.humidityPct, s.pressureHpa, s.airQualityPct, s.uptimeSec,
+            s.dhtValid ? "true" : "false", s.dhtTemperatureC, s.dhtHumidityPct);
         json += buf;
     }
     json += "]}";

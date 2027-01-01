@@ -53,6 +53,12 @@ struct SensorData {
     bool hasPressure = false;
     bool envValid = false;
 
+    // Diagnostyka / porownanie czujnikow (nie trafia do CSV ani Supabase)
+    bool bmeValid = false;
+    bool dhtValid = false;
+    float dhtTemperatureC = 0.0f;
+    float dhtHumidityPct = 0.0f;
+
     int airQualityRaw = 0;
     int airQualityMv = 0;
     int airQualityPct = 100;
